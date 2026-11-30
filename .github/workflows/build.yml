@@ -1,0 +1,80 @@
+name: Build
+
+on:
+  push:
+    branches: [main, "arena/**"]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  # Validates the single-file web edition and packages it as a Windows-ready zip.
+  web-windows:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Extract and syntax-check game JavaScript
+        run: |
+          python3 - <<'EOF'
+          import re
+          html = open('index.html').read()
+          m = re.search(r'<script>(.*)</script>', html, re.S)
+          assert m, "no <script> block found in index.html"
+          open('/tmp/game.js', 'w').write(m.group(1))
+          EOF
+          node --check /tmp/game.js
+
+      - name: Sanity-check Unity C# script (balanced delimiters)
+        run: |
+          python3 - <<'EOF'
+          import re
+          src = open('Unity/Assets/Scripts/IntersectionController.cs').read()
+          s = re.sub(r'"(?:\\.|[^"\\])*"', '""', src)
+          s = re.sub(r'//.*', '', s)
+          for a, b in [('{', '}'), ('(', ')'), ('[', ']')]:
+              assert s.count(a) == s.count(b), f"unbalanced {a}{b}"
+          print("C# delimiters balanced")
+          EOF
+
+      - name: Package web edition (zip)
+        run: |
+          mkdir -p dist
+          cp index.html "Launch Intersection-Controller.bat" README.md dist/
+          cd dist && zip -r ../intersection-controller-web.zip . && cd ..
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: intersection-controller-web-windows
+          path: intersection-controller-web.zip
+          retention-days: 30
+
+  # Builds the Unity project to a Windows x64 standalone .exe.
+  # Requires repo secrets: UNITY_EMAIL, UNITY_PASSWORD, UNITY_LICENSE
+  # (a free Unity Personal license is enough for game-ci). Skipped otherwise.
+  unity-windows:
+    if: ${{ secrets.UNITY_LICENSE != '' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Unity Build (StandaloneWindows64)
+        uses: game-ci/unity-builder@v4
+        env:
+          UNITY_EMAIL: ${{ secrets.UNITY_EMAIL }}
+          UNITY_PASSWORD: ${{ secrets.UNITY_PASSWORD }}
+          UNITY_LICENSE: ${{ secrets.UNITY_LICENSE }}
+        with:
+          projectPath: Unity
+          targetPlatform: StandaloneWindows64
+          buildName: IntersectionController
+          buildsPath: dist/unity
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: intersection-controller-windows-unity
+          path: dist/unity/**/*
+          retention-days: 30
