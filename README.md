@@ -1,50 +1,42 @@
-# Intersection-Controller
+# Intersection-Controller — Windows PC Edition (7 / 10 / 11, Ad-Free)
 
-## Windows PC Edition (Unity) — ad-free
+Original, **100% ad-free**, fully offline Windows PC implementation of
+*Intersection Controller* (v1.22.1 gameplay mechanics: manual 4-way traffic
+signal control, simulation/auto mode, curved turning lanes, day/night cycle,
+crash physics, and progressive traffic density).
 
-The primary PC build is a **Unity project** in [`Unity/`](Unity/) — original
-code, **no ads, no in-app purchases, no trackers, no network calls**.
-Build it for Windows 7 (Unity 2019.4/2020.3 LTS) or Windows 10/11 (any newer
-LTS). See [`Unity/README.md`](Unity/README.md) for step-by-step instructions.
+**Zero ads · Zero trackers · Zero in-app purchases · Zero network calls.**
 
-## Browser fallback (7 / 10 / 11)
+## Download Windows PC Build (`.exe`) from GitHub Actions
 
-An original, fully offline single-file HTML build of the same game:
-**`index.html`** (launch via `Launch Intersection-Controller.bat`).
+Every push and workflow run builds a ready-to-run standalone Windows executable
+(**`IntersectionController.exe`**, single-file native `.exe` compatible out of
+the box with **Windows 7 SP1, Windows 10, and Windows 11**):
 
-### Run it
+1. Open the [**Actions**](../../actions) tab on GitHub.
+2. Click the latest **Build** workflow run.
+3. Download **`IntersectionController-Windows-PC`** under **Artifacts**, unzip,
+   and run **`IntersectionController.exe`**.
 
-- Double-click **`Launch Intersection-Controller.bat`**, or
-- open **`index.html`** in any browser (it is a single self-contained file).
+## Project Structure
 
-Browser notes:
+- **`Unity/`** — Complete **Unity PC project** (`Assets/Scenes/Main.unity`,
+  `Assets/Scripts/IntersectionController.cs`, `Packages/manifest.json`,
+  `ProjectSettings/`). Pinned to Unity `2020.3.48f1` LTS so built players run on
+  Windows 7 SP1 as well as Windows 10/11. Also wired up to
+  `game-ci/unity-builder@v4` in GitHub Actions when `UNITY_LICENSE` secrets are set.
+- **`WindowsPC/IntersectionControllerWin.cs`** — Standalone C# Windows desktop
+  build compiled automatically on `windows-latest` in GitHub Actions into
+  `IntersectionController.exe` with zero external dependencies.
+- **`.github/workflows/build.yml`** — GitHub Actions CI/CD build workflow.
 
-- **Windows 10 / 11** — any modern browser (Edge, Chrome, Firefox) works.
-- **Windows 7** — use a browser that still supports Windows 7 (e.g. Firefox ESR
-  or Supermium); the game itself only needs HTML5 canvas.
+## Controls
 
-### How to play
-
-Take control of the traffic lights and keep traffic flowing without crashes.
-
-| Action | Control |
+| Action | Input |
 | --- | --- |
-| Switch green direction | Click a traffic light, a HUD button, or press **Space** |
-| Auto mode (AI cycles lights) | **A** or the Auto button |
-| Day / night | **N** or the Day/Night button |
-| Pause | **P** |
+| Switch green traffic light axis | Click any corner traffic light or press **Space** |
+| Simulation / Auto mode | **A** (or click **Auto**) |
+| Toggle Day / Night | **N** (or click **Day/Night**) |
+| Pause / Resume | **P** |
 | Restart | **R** |
-
-- Cars stop at red/yellow lights; green lets them through.
-- Each car that completes its route scores **10 points**.
-- **3 crashes = game over.** Best score is saved locally.
-- Traffic gets denser every 30 seconds (level up).
-
-### Files
-
-- `index.html` — the complete game (HTML + CSS + JS, single file, offline)
-- `Launch Intersection-Controller.bat` — one-click launcher for Windows
-
-> Note: the Android release (`v1.22.1` XAPK on the `a` release tag) is a
-> third-party app; this repository instead ships an original Windows
-> implementation that is ad-free by design.
+| Fullscreen toggle | **F11** (`Esc` exits fullscreen) |

@@ -1,67 +1,100 @@
-name: Build
+name: Build Windows PC
 
 on:
   push:
-    branches: [main, "arena/**"]
+    branches:
+      - main
+      - "arena/**"
   pull_request:
   workflow_dispatch:
 
 jobs:
-  # Validates the single-file web edition and packages it as a Windows-ready zip.
-  web-windows:
-    runs-on: ubuntu-latest
+  windows-pc:
+    name: Windows PC (.exe) — Win 7/10/11
+    runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
-      - uses: actions/setup-node@v4
+      - name: Validate Unity PC project structure
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $required = @(
+            "Unity/Assets/Scenes/Main.unity",
+            "Unity/Assets/Scenes/Main.unity.meta",
+            "Unity/Assets/Scripts/IntersectionController.cs",
+            "Unity/Assets/Scripts/IntersectionController.cs.meta",
+            "Unity/Packages/manifest.json",
+            "Unity/ProjectSettings/ProjectVersion.txt",
+            "Unity/ProjectSettings/EditorBuildSettings.asset"
+          )
+          foreach ($f in $required) {
+            if (-not (Test-Path $f)) { throw "Missing required Unity file: $f" }
+          }
+          $manifest = Get-Content "Unity/Packages/manifest.json" -Raw | ConvertFrom-Json
+          if ($manifest.dependencies.PSObject.Properties.Name -match "ads|analytics|purchasing") {
+            throw "Ad/analytics package detected in Unity manifest!"
+          }
+          Write-Host "Unity PC project structure verified (ad-free)."
+
+      - name: Compile standalone Windows PC executable (Win 7/10/11)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $csc = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
+          if (-not (Test-Path $csc)) {
+            throw ".NET Framework csc.exe not found at $csc"
+          }
+          & $csc /nologo /target:winexe /optimize+ /platform:anycpu `
+            /out:dist\IntersectionController.exe `
+            /r:System.dll /r:System.Core.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll `
+            WindowsPC\IntersectionControllerWin.cs
+          if ($LASTEXITCODE -ne 0) { throw "csc.exe failed with exit code $LASTEXITCODE" }
+          $exe = Get-Item "dist\IntersectionController.exe"
+          Write-Host ("Built IntersectionController.exe ({0} bytes)" -f $exe.Length)
+          Copy-Item README.md dist\README.txt
+
+      - name: Upload Windows PC executable artifact
+        uses: actions/upload-artifact@v4
         with:
-          node-version: 20
-
-      - name: Extract and syntax-check game JavaScript
-        run: |
-          python3 - <<'EOF'
-          import re
-          html = open('index.html').read()
-          m = re.search(r'<script>(.*)</script>', html, re.S)
-          assert m, "no <script> block found in index.html"
-          open('/tmp/game.js', 'w').write(m.group(1))
-          EOF
-          node --check /tmp/game.js
-
-      - name: Sanity-check Unity C# script (balanced delimiters)
-        run: |
-          python3 - <<'EOF'
-          import re
-          src = open('Unity/Assets/Scripts/IntersectionController.cs').read()
-          s = re.sub(r'"(?:\\.|[^"\\])*"', '""', src)
-          s = re.sub(r'//.*', '', s)
-          for a, b in [('{', '}'), ('(', ')'), ('[', ']')]:
-              assert s.count(a) == s.count(b), f"unbalanced {a}{b}"
-          print("C# delimiters balanced")
-          EOF
-
-      - name: Package web edition (zip)
-        run: |
-          mkdir -p dist
-          cp index.html "Launch Intersection-Controller.bat" README.md dist/
-          cd dist && zip -r ../intersection-controller-web.zip . && cd ..
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: intersection-controller-web-windows
-          path: intersection-controller-web.zip
+          name: IntersectionController-Windows-PC
+          path: |
+            dist/IntersectionController.exe
+            dist/README.txt
           retention-days: 30
 
-  # Builds the Unity project to a Windows x64 standalone .exe.
-  # Requires repo secrets: UNITY_EMAIL, UNITY_PASSWORD, UNITY_LICENSE
-  # (a free Unity Personal license is enough for game-ci). Skipped otherwise.
   unity-windows:
-    if: ${{ secrets.UNITY_LICENSE != '' }}
+    name: Unity Engine Build (StandaloneWindows64)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - name: Check Unity license secrets
+        id: creds
+        env:
+          UNITY_LICENSE: ${{ secrets.UNITY_LICENSE }}
+          UNITY_EMAIL: ${{ secrets.UNITY_EMAIL }}
+          UNITY_PASSWORD: ${{ secrets.UNITY_PASSWORD }}
+        run: |
+          if [ -n "$UNITY_LICENSE" ] && [ -n "$UNITY_EMAIL" ] && [ -n "$UNITY_PASSWORD" ]; then
+            echo "available=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "available=false" >> "$GITHUB_OUTPUT"
+            {
+              echo "### Unity Engine CI Build (Optional)"
+              echo "Repository secrets \`UNITY_LICENSE\`, \`UNITY_EMAIL\`, and \`UNITY_PASSWORD\` are not configured yet, so the headless Unity Editor cloud build step was skipped."
+              echo ""
+              echo "- **Ready-to-play Windows PC \`.exe\`:** Download **\`IntersectionController-Windows-PC\`** from the **Windows PC (.exe)** job in this run."
+              echo "- **Local Unity build:** Open the \`Unity/\` folder in Unity Hub (Unity 2020.3 LTS+) and click **File → Build Settings → Build**."
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
 
-      - name: Unity Build (StandaloneWindows64)
+      - name: Checkout repository
+        if: steps.creds.outputs.available == 'true'
+        uses: actions/checkout@v4
+
+      - name: Build Unity StandaloneWindows64 Player
+        if: steps.creds.outputs.available == 'true'
         uses: game-ci/unity-builder@v4
         env:
           UNITY_EMAIL: ${{ secrets.UNITY_EMAIL }}
@@ -73,8 +106,10 @@ jobs:
           buildName: IntersectionController
           buildsPath: dist/unity
 
-      - uses: actions/upload-artifact@v4
+      - name: Upload Unity Windows64 artifact
+        if: steps.creds.outputs.available == 'true'
+        uses: actions/upload-artifact@v4
         with:
-          name: intersection-controller-windows-unity
+          name: IntersectionController-Unity-Windows64
           path: dist/unity/**/*
           retention-days: 30

@@ -1,12 +1,21 @@
 // Intersection Controller — Windows PC edition (Unity).
 // Original, ad-free implementation. Everything in the scene is generated at
-// runtime, so no assets are required: create an empty scene, add an empty
-// GameObject named "Game" and attach this script.
+// runtime: Main.unity boots automatically via RuntimeInitializeOnLoadMethod,
+// or you can attach this script to any GameObject in an empty scene.
 using System.Collections.Generic;
 using UnityEngine;
 
 public class IntersectionController : MonoBehaviour
 {
+    [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
+    static void AutoBootstrap()
+    {
+        if (FindObjectOfType<IntersectionController>() == null)
+        {
+            var go = new GameObject("IntersectionController");
+            go.AddComponent<IntersectionController>();
+        }
+    }
     // ----- world constants (units = pixels, y-up) -----
     const float W = 960f, H = 600f;
     const float CX = W / 2f, CY = H / 2f;
@@ -465,7 +474,7 @@ public class IntersectionController : MonoBehaviour
         {
             if (!c.active) continue;
             c.go.transform.position = new Vector3(c.pos.x, c.pos.y, 0f);
-            c.go.transform.rotation = Quaternion.Euler(0f, 0f, -c.angle * Mathf.Rad2Deg);
+            c.go.transform.rotation = Quaternion.Euler(0f, 0f, c.angle * Mathf.Rad2Deg);
         }
         // sparks as camera-facing GUI-less quads would need objects; draw them in OnGUI instead.
         // lights
