@@ -1,0 +1,80 @@
+name: Windows 7 desktop build
+
+on:
+  push:
+    paths:
+      - 'windows7-port/**'
+      - '.github/workflows/windows7-build.yml'
+  pull_request:
+    paths:
+      - 'windows7-port/**'
+      - '.github/workflows/windows7-build.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows7-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: windows-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 8
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '8'
+
+      - name: Build desktop JAR
+        shell: cmd
+        run: windows7-port\build.bat
+
+      - name: Verify all maps and simulations
+        shell: cmd
+        run: java -jar windows7-port\release\IntersectionController.jar --verify
+
+      - name: Confirm Java 8 bytecode
+        shell: powershell
+        run: |
+          $output = & javap -verbose -classpath windows7-port/release/IntersectionController.jar intersection.controller.IntersectionController
+          $major = $output | Select-String 'major version'
+          Write-Host $major
+          if ($major -notmatch 'major version:\s*52') {
+            throw "Expected Java 8 class-file version 52."
+          }
+
+      - name: Render gameplay screenshot
+        shell: cmd
+        run: java -jar windows7-port\release\IntersectionController.jar --screenshot windows7-port\screenshots\windows7-edition.png 0
+
+      - name: Package Windows 7 download
+        shell: powershell
+        run: |
+          $release = Resolve-Path 'windows7-port/release'
+          $zip = Join-Path $release 'IntersectionController-Windows7.zip'
+          $files = @(
+            'IntersectionController.jar',
+            'play-windows7.bat',
+            'README.txt'
+          ) | ForEach-Object { Join-Path $release $_ }
+          if (Test-Path $zip) {
+            Remove-Item $zip -Force
+          }
+          Compress-Archive -LiteralPath $files -DestinationPath $zip -CompressionLevel Optimal
+
+      - name: Upload Windows 7 package
+        uses: actions/upload-artifact@v4
+        with:
+          name: IntersectionController-Windows7
+          path: |
+            windows7-port/release/IntersectionController-Windows7.zip
+            windows7-port/screenshots/windows7-edition.png
+          if-no-files-found: error
+          retention-days: 30

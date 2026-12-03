@@ -1,0 +1,5 @@
+build/
+*.class
+*.log
+release/IntersectionController.jar
+release/IntersectionController-Windows7.zip
