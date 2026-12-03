@@ -123,7 +123,9 @@ public class IntersectionController : MonoBehaviour
     readonly List<Veh> vehicles = new List<Veh>();
     readonly HashSet<int> swiped = new HashSet<int>();
 
-    bool inMenu = true, paused, ended, won, nightMode;
+    bool inMenu = true, paused, ended, won, nightMode, autoPhases;
+    int autoPhaseStep;
+    float autoPhaseTimer = 6f;
     GameMode mode = GameMode.HighScore;
     MapPreset currentPreset;
     Veh inspected;
@@ -454,6 +456,7 @@ public class IntersectionController : MonoBehaviour
 
         if (Input.GetKeyDown(KeyCode.Space)) foreach (var e in edges) ToggleSignal(e);
         if (Input.GetKeyDown(KeyCode.X)) foreach (var e in edges) if (e.hasSignal && e.sig == SignalState.Green) ToggleSignal(e);
+        if (Input.GetKeyDown(KeyCode.A)) { autoPhases = !autoPhases; if (autoPhases) { autoPhaseStep = 0; autoPhaseTimer = 5.5f; ApplyAutoAxis(true); } }
         if (Input.GetKeyDown(KeyCode.N)) nightMode = !nightMode;
         if (Input.GetKeyDown(KeyCode.P)) paused = !paused;
         if (Input.GetKeyDown(KeyCode.R)) StartPreset(currentPreset);
@@ -485,6 +488,19 @@ public class IntersectionController : MonoBehaviour
         return hit;
     }
 
+    void ApplyAutoAxis(bool ewGreen)
+    {
+        foreach (var e in edges)
+        {
+            if (!e.hasSignal) continue;
+            float ang;
+            e.Eval(e.len, out ang);
+            bool isEw = Mathf.Abs(Mathf.Cos(ang)) >= Mathf.Abs(Mathf.Sin(ang));
+            if (isEw == ewGreen) { e.sig = SignalState.Green; e.nextSig = SignalState.Green; e.sigTimer = 0f; }
+            else if (e.sig == SignalState.Green) { e.sig = SignalState.Yellow; e.nextSig = SignalState.Red; e.sigTimer = 1.0f; }
+        }
+    }
+
     void StepSimulation(float dt)
     {
         elapsed += dt;
@@ -497,6 +513,15 @@ public class IntersectionController : MonoBehaviour
 
         foreach (var e in edges)
             if (e.sig == SignalState.Yellow && (e.sigTimer -= dt) <= 0f) e.sig = e.nextSig;
+
+        if (autoPhases && (autoPhaseTimer -= dt) <= 0f)
+        {
+            autoPhaseStep = (autoPhaseStep + 1) % 4;
+            if (autoPhaseStep == 0) { ApplyAutoAxis(true); autoPhaseTimer = 6f; }
+            else if (autoPhaseStep == 1) { foreach (var e in edges) if (e.hasSignal && e.sig == SignalState.Green) ToggleSignal(e); autoPhaseTimer = 1.7f; }
+            else if (autoPhaseStep == 2) { ApplyAutoAxis(false); autoPhaseTimer = 6f; }
+            else { foreach (var e in edges) if (e.hasSignal && e.sig == SignalState.Green) ToggleSignal(e); autoPhaseTimer = 1.7f; }
+        }
 
         spawnTimer -= dt;
         if (spawnTimer <= 0f)
@@ -517,6 +542,7 @@ public class IntersectionController : MonoBehaviour
                 continue;
             }
             var ce = v.route[v.idx];
+            Edge ne = (v.idx + 1 < v.route.Count) ? v.route[v.idx + 1] : null;
             float target = v.manualStop ? 0f : v.maxSpeed;
             if (v.kind != VehicleKind.Train)
             {
@@ -525,17 +551,35 @@ public class IntersectionController : MonoBehaviour
                     float stopS = Mathf.Max(0f, ce.len - v.len * 0.5f - 10f);
                     if (v.s <= stopS + 3f) target = Mathf.Min(target, Mathf.Max(0f, (stopS - v.s) * 6f));
                 }
+                else if (ne != null && ne.hasSignal && ne.sig != SignalState.Green)
+                {
+                    float rem = (ce.len - v.s) + Mathf.Max(0f, ne.len - v.len * 0.5f - 10f);
+                    if (rem < 55f) target = Mathf.Min(target, Mathf.Max(0f, rem * 5.5f));
+                }
                 float ca = Mathf.Cos(v.angle), sa = Mathf.Sin(v.angle);
                 foreach (var o in vehicles)
                 {
                     if (o == v) continue;
+                    float gap = (v.len + o.len) * 0.5f + 10f;
+                    var oe = o.route[o.idx];
+                    if (oe == ce && o.s > v.s)
+                    {
+                        float ds = o.s - v.s - gap;
+                        if (ds < 34f) target = Mathf.Min(target, Mathf.Max(0f, ds * 6f));
+                        continue;
+                    }
+                    if (ne != null && oe == ne)
+                    {
+                        float ds = (ce.len - v.s) + o.s - gap;
+                        if (ds < 34f) target = Mathf.Min(target, Mathf.Max(0f, ds * 6f));
+                        continue;
+                    }
                     Vector2 r = o.pos - v.pos;
                     float dx = r.x * ca + r.y * sa, dy = -r.x * sa + r.y * ca;
-                    float gap = (v.len + o.len) * 0.5f + 10f;
                     if (dx > 0f && dx < gap + 26f && Mathf.Abs(dy) < (v.wid + o.wid) * 0.55f)
                     {
                         float dot = Mathf.Cos(v.angle) * Mathf.Cos(o.angle) + Mathf.Sin(v.angle) * Mathf.Sin(o.angle);
-                        if (dot > 0.35f || mode == GameMode.Simulation)
+                        if (dot > 0.30f || mode == GameMode.Simulation)
                             target = Mathf.Min(target, Mathf.Max(0f, (dx - gap) * 6f));
                     }
                 }
@@ -586,11 +630,14 @@ public class IntersectionController : MonoBehaviour
             {
                 var va = vehicles[a];
                 if (va.crashed) continue;
+                var ea = va.route[va.idx];
                 float ca = Mathf.Cos(va.angle), sa = Mathf.Sin(va.angle);
                 for (int b = a + 1; b < vehicles.Count; b++)
                 {
                     var vb = vehicles[b];
-                    if (vb.crashed || va.route[va.idx] == vb.route[vb.idx]) continue;
+                    if (vb.crashed) continue;
+                    var eb = vb.route[vb.idx];
+                    if (ea == eb || ea.to == eb.from || eb.to == ea.from || ea.from == eb.from) continue;
                     Vector2 r = vb.pos - va.pos;
                     float dx = r.x * ca + r.y * sa, dy = -r.x * sa + r.y * ca;
                     if (Mathf.Abs(dx) < (va.len + vb.len) * 0.42f && Mathf.Abs(dy) < (va.wid + vb.wid) * 0.42f)
@@ -639,9 +686,10 @@ public class IntersectionController : MonoBehaviour
         if (GUI.Button(new Rect(12, 34, 90, 28), "Maps")) { inMenu = true; }
         if (GUI.Button(new Rect(110, 34, 110, 28), "All Red (X)")) foreach (var e in edges) if (e.hasSignal && e.sig == SignalState.Green) ToggleSignal(e);
         if (GUI.Button(new Rect(228, 34, 120, 28), "Flip All (Space)")) foreach (var e in edges) ToggleSignal(e);
-        if (GUI.Button(new Rect(356, 34, 100, 28), nightMode ? "Day (N)" : "Night (N)")) nightMode = !nightMode;
-        if (GUI.Button(new Rect(464, 34, 100, 28), paused ? "Resume (P)" : "Pause (P)")) paused = !paused;
-        if (GUI.Button(new Rect(572, 34, 100, 28), "Restart (R)")) StartPreset(currentPreset);
+        if (GUI.Button(new Rect(356, 34, 110, 28), "Auto (A): " + (autoPhases ? "ON" : "OFF"))) { autoPhases = !autoPhases; if (autoPhases) { autoPhaseStep = 0; autoPhaseTimer = 5.5f; ApplyAutoAxis(true); } }
+        if (GUI.Button(new Rect(474, 34, 100, 28), nightMode ? "Day (N)" : "Night (N)")) nightMode = !nightMode;
+        if (GUI.Button(new Rect(582, 34, 100, 28), paused ? "Resume (P)" : "Pause (P)")) paused = !paused;
+        if (GUI.Button(new Rect(690, 34, 100, 28), "Restart (R)")) StartPreset(currentPreset);
 
         if (ended)
         {

@@ -10,11 +10,16 @@ of a multi-intersection traffic-signal control game.
 > they are 100% original clean-room C# implementations that are ad-free by
 > design.
 
-## Download Windows PC Build (`.exe`) from GitHub Actions
+## Download Windows PC Builds (`.exe`) from GitHub Actions
 
-Every push and workflow run compiles a ready-to-run standalone Windows
-executable (**`IntersectionController.exe`**, single-file native `.exe`
-compatible out of the box with **Windows 7 SP1, Windows 10, and Windows 11**):
+Every push and workflow run compiles three ready-to-run standalone Windows
+executables (with embedded Windows 7 / 8.1 / 10 / 11 compatibility manifest,
+Per-Monitor DPI awareness, custom `.ico` icon, and procedural WAV audio — zero
+external DLLs required):
+
+- **`IntersectionController.exe`** — Universal AnyCPU build (Windows 7 SP1 / 10 / 11)
+- **`IntersectionController-x64.exe`** — Dedicated 64-bit build (Windows 7 / 10 / 11 x64)
+- **`IntersectionController-x86.exe`** — Dedicated 32-bit build (Windows 7 / 10 x86)
 
 1. Open the [**Actions**](../../actions) tab on GitHub.
 2. Click the latest **Build Windows PC** workflow run.
@@ -46,6 +51,8 @@ compatible out of the box with **Windows 7 SP1, Windows 10, and Windows 11**):
 | Inspect vehicle route / stop vehicle | **Left-click** a vehicle |
 | Pan / Zoom map camera | **Right-drag** (or Arrow keys) / **Mouse Wheel** |
 | All signals Red / Flip all signals | **X** / **Space** |
+| Automatic timed signal phases | **A** |
+| Sound effects mute / unmute | **M** |
 | Night mode / Rain weather | **N** / **W** |
 | Traffic flow scale | **+** / **-** |
 | Pause / Restart / Recenter / Fullscreen | **P** / **R** / **C** / **F11** |

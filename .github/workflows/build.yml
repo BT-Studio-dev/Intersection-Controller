@@ -10,13 +10,13 @@ on:
 
 jobs:
   windows-pc:
-    name: Windows PC (.exe) — Win 7/10/11
+    name: Windows PC (.exe) — Win 7/10/11 (x64, x86, AnyCPU)
     runs-on: windows-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Validate Unity PC project structure
+      - name: Validate & compile-check Unity PC C# project
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -36,24 +36,184 @@ jobs:
           if ($manifest.dependencies.PSObject.Properties.Name -match "ads|analytics|purchasing") {
             throw "Ad/analytics package detected in Unity manifest!"
           }
-          Write-Host "Unity PC project structure verified (ad-free)."
 
-      - name: Compile standalone Windows PC executable (Win 7/10/11)
+          $stub = @'
+          using System;
+          namespace UnityEngine {
+              public enum RuntimeInitializeLoadType { AfterSceneLoad }
+              public sealed class RuntimeInitializeOnLoadMethodAttribute : Attribute {
+                  public RuntimeInitializeOnLoadMethodAttribute(RuntimeInitializeLoadType t) {}
+              }
+              public struct Vector2 {
+                  public float x, y;
+                  public Vector2(float x, float y) { this.x = x; this.y = y; }
+                  public static Vector2 zero { get { return new Vector2(0,0); } }
+                  public static Vector2 left { get { return new Vector2(-1,0); } }
+                  public static Vector2 right { get { return new Vector2(1,0); } }
+                  public static Vector2 up { get { return new Vector2(0,1); } }
+                  public static Vector2 down { get { return new Vector2(0,-1); } }
+                  public static Vector2 operator +(Vector2 a, Vector2 b) { return new Vector2(a.x+b.x, a.y+b.y); }
+                  public static Vector2 operator -(Vector2 a, Vector2 b) { return new Vector2(a.x-b.x, a.y-b.y); }
+                  public static Vector2 operator *(Vector2 a, float s) { return new Vector2(a.x*s, a.y*s); }
+                  public static Vector2 operator *(float s, Vector2 a) { return new Vector2(a.x*s, a.y*s); }
+                  public static float Distance(Vector2 a, Vector2 b) { return 0f; }
+                  public static Vector2 Lerp(Vector2 a, Vector2 b, float t) { return a; }
+                  public static implicit operator Vector2(Vector3 v) { return new Vector2(v.x, v.y); }
+              }
+              public struct Vector3 {
+                  public float x, y, z;
+                  public Vector3(float x, float y, float z) { this.x = x; this.y = y; this.z = z; }
+                  public static Vector3 operator -(Vector3 a, Vector3 b) { return new Vector3(a.x-b.x, a.y-b.y, a.z-b.z); }
+              }
+              public struct Quaternion { public static Quaternion Euler(float x, float y, float z) { return new Quaternion(); } }
+              public struct Color {
+                  public float r, g, b, a;
+                  public Color(float r, float g, float b) { this.r=r; this.g=g; this.b=b; this.a=1f; }
+                  public static Color white { get { return new Color(1,1,1); } }
+                  public static Color green { get { return new Color(0,1,0); } }
+              }
+              public struct Rect { public Rect(float x, float y, float w, float h) {} }
+              public class Object {
+                  public static T FindObjectOfType<T>() where T : class { return null; }
+                  public static void Destroy(Object o) {}
+              }
+              public class Component : Object {
+                  public Transform transform { get { return null; } }
+                  public GameObject gameObject { get { return null; } }
+              }
+              public class Behaviour : Component {}
+              public class MonoBehaviour : Behaviour {}
+              public class Transform : Component {
+                  public Vector3 position;
+                  public Vector3 localScale;
+                  public Quaternion rotation;
+                  public void SetParent(Transform p, bool worldPositionStays) {}
+              }
+              public class GameObject : Object {
+                  public string tag;
+                  public Transform transform { get { return null; } }
+                  public GameObject(string name) {}
+                  public T AddComponent<T>() where T : new() { return new T(); }
+              }
+              public class Texture2D : Object {
+                  public Texture2D(int w, int h) {}
+                  public void SetPixel(int x, int y, Color c) {}
+                  public void Apply() {}
+              }
+              public class Sprite : Object {
+                  public static Sprite Create(Texture2D t, Rect r, Vector2 p, float ppu) { return null; }
+              }
+              public class SpriteRenderer : Component {
+                  public Sprite sprite;
+                  public Color color;
+                  public int sortingOrder;
+              }
+              public class Camera : Component {
+                  public static Camera main { get { return null; } }
+                  public bool orthographic;
+                  public float orthographicSize;
+                  public Color backgroundColor;
+                  public Vector3 ScreenToWorldPoint(Vector3 p) { return p; }
+              }
+              public enum KeyCode { Space, X, A, N, P, R }
+              public static class Input {
+                  public static Vector3 mousePosition { get { return new Vector3(); } }
+                  public static float GetAxis(string n) { return 0f; }
+                  public static bool GetMouseButtonDown(int b) { return false; }
+                  public static bool GetMouseButton(int b) { return false; }
+                  public static bool GetMouseButtonUp(int b) { return false; }
+                  public static bool GetKeyDown(KeyCode k) { return false; }
+              }
+              public static class Time { public static float deltaTime { get { return 0.016f; } } }
+              public static class Screen {
+                  public static int width { get { return 1080; } }
+                  public static int height { get { return 680; } }
+              }
+              public static class PlayerPrefs {
+                  public static int GetInt(string k, int d) { return d; }
+                  public static void SetInt(string k, int v) {}
+              }
+              public static class Random {
+                  public static float value { get { return 0.5f; } }
+                  public static int Range(int a, int b) { return a; }
+              }
+              public static class Mathf {
+                  public const float Rad2Deg = 57.29578f;
+                  public static float Max(float a, float b) { return a > b ? a : b; }
+                  public static float Min(float a, float b) { return a < b ? a : b; }
+                  public static float Abs(float a) { return a < 0 ? -a : a; }
+                  public static float Sin(float a) { return 0f; }
+                  public static float Cos(float a) { return 1f; }
+                  public static float Atan2(float y, float x) { return 0f; }
+                  public static float Clamp(float v, float mn, float mx) { return v; }
+              }
+              public static class GUI {
+                  public static void Box(Rect r, string t) {}
+                  public static void Label(Rect r, string t) {}
+                  public static bool Button(Rect r, string t) { return false; }
+              }
+          }
+          '@
+          $stubPath = Join-Path $env:TEMP "UnityStub.cs"
+          Set-Content -Path $stubPath -Value $stub -Encoding UTF8
+          $csc = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
+          & $csc /nologo /target:library /out:"$env:TEMP\UnityCheck.dll" "Unity\Assets\Scripts\IntersectionController.cs" $stubPath
+          if ($LASTEXITCODE -ne 0) { throw "Unity C# script failed compile check!" }
+          Write-Host "Unity PC C# script compiled cleanly with 0 errors."
+
+      - name: Generate Windows .ico & compile Win 7/10/11 executables (AnyCPU, x64, x86)
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           New-Item -ItemType Directory -Force -Path dist | Out-Null
+
+          Add-Type -AssemblyName System.Drawing
+          $bmp = New-Object System.Drawing.Bitmap(32, 32)
+          $g = [System.Drawing.Graphics]::FromImage($bmp)
+          $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
+          $g.Clear([System.Drawing.Color]::Transparent)
+          $bBox = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(255, 28, 34, 44))
+          $g.FillRectangle($bBox, 6, 1, 20, 30)
+          $bR = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(255, 255, 62, 58))
+          $bY = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(255, 255, 212, 42))
+          $bG = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(255, 46, 255, 120))
+          $g.FillEllipse($bR, 12, 3, 8, 8)
+          $g.FillEllipse($bY, 12, 12, 8, 8)
+          $g.FillEllipse($bG, 12, 21, 8, 8)
+          $g.Dispose()
+
+          $pngStream = New-Object System.IO.MemoryStream
+          $bmp.Save($pngStream, [System.Drawing.Imaging.ImageFormat]::Png)
+          $pngBytes = $pngStream.ToArray()
+          $bmp.Dispose()
+
+          $icoPath = "dist\app.ico"
+          $fs = [System.IO.File]::Create($icoPath)
+          $bw = New-Object System.IO.BinaryWriter($fs)
+          $bw.Write([uint16]0); $bw.Write([uint16]1); $bw.Write([uint16]1)
+          $bw.Write([byte]32); $bw.Write([byte]32); $bw.Write([byte]0); $bw.Write([byte]0)
+          $bw.Write([uint16]1); $bw.Write([uint16]32)
+          $bw.Write([uint32]$pngBytes.Length); $bw.Write([uint32]22)
+          $bw.Write($pngBytes)
+          $bw.Close(); $fs.Close()
+
           $csc = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
-          if (-not (Test-Path $csc)) {
-            throw ".NET Framework csc.exe not found at $csc"
+          $targets = @(
+            @{ Arch = "anycpu"; Out = "dist\IntersectionController.exe" },
+            @{ Arch = "x64";    Out = "dist\IntersectionController-x64.exe" },
+            @{ Arch = "x86";    Out = "dist\IntersectionController-x86.exe" }
+          )
+          foreach ($t in $targets) {
+            & $csc /nologo /target:winexe /optimize+ "/platform:$($t.Arch)" `
+              /win32icon:dist\app.ico /win32manifest:WindowsPC\app.manifest `
+              "/out:$($t.Out)" `
+              /r:System.dll /r:System.Core.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll `
+              WindowsPC\IntersectionControllerWin.cs
+            if ($LASTEXITCODE -ne 0) { throw "csc.exe failed for $($t.Arch)" }
+            $fi = Get-Item $t.Out
+            Write-Host ("Built {0} ({1} bytes)" -f $fi.Name, $fi.Length)
           }
-          & $csc /nologo /target:winexe /optimize+ /platform:anycpu `
-            /out:dist\IntersectionController.exe `
-            /r:System.dll /r:System.Core.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll `
-            WindowsPC\IntersectionControllerWin.cs
-          if ($LASTEXITCODE -ne 0) { throw "csc.exe failed with exit code $LASTEXITCODE" }
-          $exe = Get-Item "dist\IntersectionController.exe"
-          Write-Host ("Built IntersectionController.exe ({0} bytes)" -f $exe.Length)
+          Remove-Item dist\app.ico -Force
           Copy-Item README.md dist\README.txt
 
       - name: Upload Windows PC executable artifact
@@ -62,6 +222,8 @@ jobs:
           name: IntersectionController-Windows-PC
           path: |
             dist/IntersectionController.exe
+            dist/IntersectionController-x64.exe
+            dist/IntersectionController-x86.exe
             dist/README.txt
           retention-days: 30
 
@@ -84,7 +246,7 @@ jobs:
               echo "### Unity Engine CI Build (Optional)"
               echo "Repository secrets \`UNITY_LICENSE\`, \`UNITY_EMAIL\`, and \`UNITY_PASSWORD\` are not configured yet, so the headless Unity Editor cloud build step was skipped."
               echo ""
-              echo "- **Ready-to-play Windows PC \`.exe\`:** Download **\`IntersectionController-Windows-PC\`** from the **Windows PC (.exe)** job in this run."
+              echo "- **Ready-to-play Windows PC \`.exe\` builds (AnyCPU, x64, x86):** Download **\`IntersectionController-Windows-PC\`** from the **Windows PC (.exe)** job in this run."
               echo "- **Local Unity build:** Open the \`Unity/\` folder in Unity Hub (Unity 2020.3 LTS+) and click **File → Build Settings → Build**."
             } >> "$GITHUB_STEP_SUMMARY"
           fi

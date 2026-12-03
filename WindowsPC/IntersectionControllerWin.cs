@@ -9,6 +9,7 @@ using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Globalization;
 using System.IO;
+using System.Media;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -17,8 +18,8 @@ using System.Windows.Forms;
 [assembly: AssemblyTitle("Intersection Controller")]
 [assembly: AssemblyDescription("Intersection Controller — Original Ad-Free Windows PC Edition")]
 [assembly: AssemblyProduct("Intersection Controller PC")]
-[assembly: AssemblyVersion("2.0.0.0")]
-[assembly: AssemblyFileVersion("2.0.0.0")]
+[assembly: AssemblyVersion("2.1.0.0")]
+[assembly: AssemblyFileVersion("2.1.0.0")]
 
 namespace IntersectionControllerPC
 {
@@ -209,9 +210,95 @@ namespace IntersectionControllerPC
         public bool ManualStop;
         public float WaitTime;
         public float MaxPatience = 22f;
+        public bool Honked;
         public bool Crashed;
         public float CrashTimer;
         public float StrobeTimer;
+    }
+
+    public static class SoundBank
+    {
+        public static bool Muted;
+        private static SoundPlayer sClick;
+        private static SoundPlayer sHorn;
+        private static SoundPlayer sCrash;
+        private static SoundPlayer sWin;
+        private static bool initialized;
+
+        public static void EnsureInit()
+        {
+            if (initialized) return;
+            initialized = true;
+            try
+            {
+                sClick = BuildPlayer(0.055, delegate(double t)
+                {
+                    return Math.Sin(2.0 * Math.PI * 880.0 * t) * Math.Exp(-t * 55.0) * 0.45;
+                });
+                sHorn = BuildPlayer(0.24, delegate(double t)
+                {
+                    double env = t < 0.02 ? t / 0.02 : (t > 0.20 ? (0.24 - t) / 0.04 : 1.0);
+                    return (Math.Sin(2.0 * Math.PI * 415.0 * t) + Math.Sin(2.0 * Math.PI * 512.0 * t)) * 0.28 * env;
+                });
+                Random nr = new Random(42);
+                sCrash = BuildPlayer(0.34, delegate(double t)
+                {
+                    double noise = nr.NextDouble() * 2.0 - 1.0;
+                    double thud = Math.Sin(2.0 * Math.PI * (110.0 - 65.0 * t) * t);
+                    return (noise * 0.55 + thud * 0.45) * Math.Exp(-t * 8.5) * 0.65;
+                });
+                sWin = BuildPlayer(0.42, delegate(double t)
+                {
+                    double f = t < 0.14 ? 523.25 : (t < 0.28 ? 659.25 : 783.99);
+                    return Math.Sin(2.0 * Math.PI * f * t) * Math.Exp(-(t % 0.14) * 9.0) * 0.42;
+                });
+            }
+            catch { }
+        }
+
+        private static SoundPlayer BuildPlayer(double durationSec, Func<double, double> sampleFn)
+        {
+            const int rate = 22050;
+            int samples = Math.Max(1, (int)(rate * durationSec));
+            int dataBytes = samples * 2;
+            MemoryStream ms = new MemoryStream(44 + dataBytes);
+            BinaryWriter bw = new BinaryWriter(ms);
+            bw.Write(Encoding.ASCII.GetBytes("RIFF"));
+            bw.Write(36 + dataBytes);
+            bw.Write(Encoding.ASCII.GetBytes("WAVEfmt "));
+            bw.Write(16);
+            bw.Write((short)1);      // PCM
+            bw.Write((short)1);      // Mono
+            bw.Write(rate);
+            bw.Write(rate * 2);      // ByteRate
+            bw.Write((short)2);      // BlockAlign
+            bw.Write((short)16);     // BitsPerSample
+            bw.Write(Encoding.ASCII.GetBytes("data"));
+            bw.Write(dataBytes);
+            for (int i = 0; i < samples; i++)
+            {
+                double v = sampleFn(i / (double)rate);
+                if (v > 1.0) v = 1.0;
+                if (v < -1.0) v = -1.0;
+                bw.Write((short)(v * 30000.0));
+            }
+            bw.Flush();
+            ms.Position = 0;
+            SoundPlayer sp = new SoundPlayer(ms);
+            sp.Load();
+            return sp;
+        }
+
+        private static void SafePlay(SoundPlayer sp)
+        {
+            if (Muted || sp == null) return;
+            try { sp.Play(); } catch { }
+        }
+
+        public static void PlayClick() { SafePlay(sClick); }
+        public static void PlayHorn() { SafePlay(sHorn); }
+        public static void PlayCrash() { SafePlay(sCrash); }
+        public static void PlayWin() { SafePlay(sWin); }
     }
 
     public sealed class Spark
@@ -555,6 +642,9 @@ namespace IntersectionControllerPC
         private float night;
         private float nightTarget;
         private bool raining;
+        private bool autoPhases;
+        private int autoPhaseStep; // 0=EW green, 1=clearance->NS, 2=NS green, 3=clearance->EW
+        private float autoPhaseTimer = 6.5f;
         private bool paused;
         private bool ended;
         private bool won;
@@ -596,6 +686,8 @@ namespace IntersectionControllerPC
             BackColor = Color.FromArgb(18, 24, 32);
             DoubleBuffered = true;
             KeyPreview = true;
+            TryApplyProceduralIcon();
+            SoundBank.EnsureInit();
 
             allMaps = BuiltInMaps.CreateAll();
             LoadCustomMaps();
@@ -614,6 +706,55 @@ namespace IntersectionControllerPC
             timer.Interval = 15;
             timer.Tick += OnTick;
             timer.Start();
+        }
+
+        private void TryApplyProceduralIcon()
+        {
+            try
+            {
+                using (Bitmap bmp = new Bitmap(32, 32))
+                using (Graphics g = Graphics.FromImage(bmp))
+                {
+                    g.SmoothingMode = SmoothingMode.AntiAlias;
+                    g.Clear(Color.Transparent);
+                    using (SolidBrush housing = new SolidBrush(Color.FromArgb(28, 34, 44)))
+                        g.FillRectangle(housing, 6, 1, 20, 30);
+                    using (Pen border = new Pen(Color.FromArgb(140, 165, 190), 1.5f))
+                        g.DrawRectangle(border, 6, 1, 19, 29);
+                    using (SolidBrush r = new SolidBrush(Color.FromArgb(255, 62, 58)))
+                        g.FillEllipse(r, 12, 3, 8, 8);
+                    using (SolidBrush y = new SolidBrush(Color.FromArgb(255, 212, 42)))
+                        g.FillEllipse(y, 12, 12, 8, 8);
+                    using (SolidBrush gr = new SolidBrush(Color.FromArgb(46, 255, 120)))
+                        g.FillEllipse(gr, 12, 21, 8, 8);
+                    Icon = Icon.FromHandle(bmp.GetHicon());
+                }
+            }
+            catch { }
+        }
+
+        private void ApplyAutoPhaseAxis(bool ewGreen)
+        {
+            if (activeMap == null) return;
+            foreach (RoadEdge e in activeMap.Edges)
+            {
+                if (!e.HasSignal) continue;
+                float ang;
+                e.Eval(e.Length, out ang);
+                bool isEw = Math.Abs(Math.Cos(ang)) >= Math.Abs(Math.Sin(ang));
+                if (isEw == ewGreen)
+                {
+                    e.Signal = SignalColor.Green;
+                    e.NextSignal = SignalColor.Green;
+                    e.SignalTimer = 0f;
+                }
+                else if (e.Signal == SignalColor.Green)
+                {
+                    e.Signal = SignalColor.Yellow;
+                    e.NextSignal = SignalColor.Red;
+                    e.SignalTimer = 1.0f;
+                }
+            }
         }
 
         private void InitRain()
@@ -833,43 +974,56 @@ namespace IntersectionControllerPC
             {
                 uiButtons.Add(new UiBtn
                 {
-                    Rect = new RectangleF(14f, 40f, 92f, 28f),
+                    Rect = new RectangleF(12f, 40f, 78f, 28f),
                     Text = "← Maps",
                     Fill = Color.FromArgb(58, 68, 84),
                     Click = delegate { screen = ScreenState.LevelSelect; RebuildUi(); }
                 });
                 uiButtons.Add(new UiBtn
                 {
-                    Rect = new RectangleF(114f, 40f, 110f, 28f),
+                    Rect = new RectangleF(96f, 40f, 94f, 28f),
                     Text = "All Red (X)",
                     Fill = Color.FromArgb(192, 57, 43),
-                    Click = delegate { SetAllSignalsRed(); }
+                    Click = delegate { SetAllSignalsRed(); SoundBank.PlayClick(); }
                 });
                 uiButtons.Add(new UiBtn
                 {
-                    Rect = new RectangleF(232f, 40f, 126f, 28f),
-                    Text = "Flip Signals (Space)",
+                    Rect = new RectangleF(196f, 40f, 118f, 28f),
+                    Text = "Flip All (Space)",
                     Fill = Color.FromArgb(39, 174, 96),
-                    Click = delegate { FlipAllSignals(); }
+                    Click = delegate { FlipAllSignals(); SoundBank.PlayClick(); }
                 });
                 uiButtons.Add(new UiBtn
                 {
-                    Rect = new RectangleF(366f, 40f, 108f, 28f),
+                    Rect = new RectangleF(320f, 40f, 114f, 28f),
+                    Text = "Auto (A): " + (autoPhases ? "ON" : "OFF"),
+                    Fill = autoPhases ? Color.FromArgb(39, 174, 96) : Color.FromArgb(52, 73, 94),
+                    Click = delegate
+                    {
+                        autoPhases = !autoPhases;
+                        if (autoPhases) { autoPhaseStep = 0; autoPhaseTimer = 5.5f; ApplyAutoPhaseAxis(true); }
+                        SoundBank.PlayClick();
+                        RebuildUi();
+                    }
+                });
+                uiButtons.Add(new UiBtn
+                {
+                    Rect = new RectangleF(440f, 40f, 84f, 28f),
                     Text = "Night (N)",
                     Fill = Color.FromArgb(52, 73, 94),
                     Click = delegate { nightTarget = nightTarget > 0.5f ? 0f : 1f; }
                 });
                 uiButtons.Add(new UiBtn
                 {
-                    Rect = new RectangleF(482f, 40f, 96f, 28f),
+                    Rect = new RectangleF(530f, 40f, 80f, 28f),
                     Text = "Rain (W)",
                     Fill = Color.FromArgb(52, 73, 94),
                     Click = delegate { raining = !raining; }
                 });
                 uiButtons.Add(new UiBtn
                 {
-                    Rect = new RectangleF(586f, 40f, 126f, 28f),
-                    Text = string.Format("Flow: {0:F1}x (+/-)", trafficScale),
+                    Rect = new RectangleF(616f, 40f, 114f, 28f),
+                    Text = string.Format("Flow {0:F1}x (+/-)", trafficScale),
                     Fill = Color.FromArgb(52, 73, 94),
                     Click = delegate
                     {
@@ -880,24 +1034,31 @@ namespace IntersectionControllerPC
                 });
                 uiButtons.Add(new UiBtn
                 {
-                    Rect = new RectangleF(720f, 40f, 96f, 28f),
-                    Text = paused ? "Resume (P)" : "Pause (P)",
+                    Rect = new RectangleF(736f, 40f, 96f, 28f),
+                    Text = "Sound (M): " + (SoundBank.Muted ? "OFF" : "ON"),
+                    Fill = Color.FromArgb(52, 73, 94),
+                    Click = delegate { SoundBank.Muted = !SoundBank.Muted; RebuildUi(); }
+                });
+                uiButtons.Add(new UiBtn
+                {
+                    Rect = new RectangleF(838f, 40f, 82f, 28f),
+                    Text = paused ? "Resume" : "Pause (P)",
                     Fill = Color.FromArgb(52, 73, 94),
                     Click = delegate { paused = !paused; RebuildUi(); }
                 });
                 uiButtons.Add(new UiBtn
                 {
-                    Rect = new RectangleF(824f, 40f, 96f, 28f),
-                    Text = "Restart (R)",
+                    Rect = new RectangleF(926f, 40f, 76f, 28f),
+                    Text = "Reset (R)",
                     Fill = Color.FromArgb(52, 73, 94),
                     Click = delegate { StartMap(activeMap); }
                 });
                 uiButtons.Add(new UiBtn
                 {
-                    Rect = new RectangleF(928f, 40f, 138f, 28f),
-                    Text = "Recenter (C)",
+                    Rect = new RectangleF(1008f, 40f, 60f, 28f),
+                    Text = "Center",
                     Fill = Color.FromArgb(52, 73, 94),
-                    Click = delegate { camX = 0f; camY = 0f; camZoom = 0.92f; }
+                    Click = delegate { camX = 0f; camY = 0f; camZoom = 0.88f; }
                 });
             }
             else if (screen == ScreenState.Editor)
@@ -1040,12 +1201,14 @@ namespace IntersectionControllerPC
                 e.Signal = SignalColor.Yellow;
                 e.NextSignal = SignalColor.Red;
                 e.SignalTimer = 1.1f;
+                SoundBank.PlayClick();
             }
             else if (e.Signal == SignalColor.Red)
             {
                 e.Signal = SignalColor.Green;
                 e.NextSignal = SignalColor.Green;
                 e.SignalTimer = 0f;
+                SoundBank.PlayClick();
             }
         }
 
@@ -1260,6 +1423,20 @@ namespace IntersectionControllerPC
                 }
             }
 
+            // Optional automatic timed phase controller
+            if (autoPhases)
+            {
+                autoPhaseTimer -= dt;
+                if (autoPhaseTimer <= 0f)
+                {
+                    autoPhaseStep = (autoPhaseStep + 1) % 4;
+                    if (autoPhaseStep == 0) { ApplyAutoPhaseAxis(true); autoPhaseTimer = 6.0f; }
+                    else if (autoPhaseStep == 1) { SetAllSignalsRed(); autoPhaseTimer = 1.7f; }
+                    else if (autoPhaseStep == 2) { ApplyAutoPhaseAxis(false); autoPhaseTimer = 6.0f; }
+                    else { SetAllSignalsRed(); autoPhaseTimer = 1.7f; }
+                }
+            }
+
             // Escalating traffic spawn
             float ramp = selectedMode == GameMode.HighScore ? (1f + elapsed / 95f) : 1.1f;
             float interval = Math.Max(0.32f, 1.35f / (trafficScale * ramp));
@@ -1318,23 +1495,40 @@ namespace IntersectionControllerPC
                         }
                     }
 
-                    // Car-following (and yielding to trains in Simulation mode)
+                    // Car-following: exact 1D path gap on current & next edge + 2D forward cone
                     float cosA = (float)Math.Cos(v.Angle);
                     float sinA = (float)Math.Sin(v.Angle);
+                    RoadEdge nextEdge = (v.RouteIndex + 1 < v.Route.Count) ? v.Route[v.RouteIndex + 1] : null;
                     foreach (Vehicle o in vehicles)
                     {
                         if (o == v) continue;
+                        float minGap = (v.Length + o.Length) * 0.5f + 10f;
+                        RoadEdge oEdge = o.Route[o.RouteIndex];
+
+                        if (oEdge == curEdge && o.S > v.S)
+                        {
+                            float ds = o.S - v.S - minGap;
+                            if (ds < 34f)
+                                target = Math.Min(target, Math.Max(0f, ds * 6f));
+                            continue;
+                        }
+                        if (nextEdge != null && oEdge == nextEdge)
+                        {
+                            float ds = (curEdge.Length - v.S) + o.S - minGap;
+                            if (ds < 34f)
+                                target = Math.Min(target, Math.Max(0f, ds * 6f));
+                            continue;
+                        }
+
                         float rx = o.Pos.X - v.Pos.X;
                         float ry = o.Pos.Y - v.Pos.Y;
                         float dx = rx * cosA + ry * sinA;
                         float dy = -rx * sinA + ry * cosA;
-                        float gap = (v.Length + o.Length) * 0.5f + 10f;
-                        if (dx > 0f && dx < gap + 28f && Math.Abs(dy) < (v.Width + o.Width) * 0.55f)
+                        if (dx > 0f && dx < minGap + 28f && Math.Abs(dy) < (v.Width + o.Width) * 0.55f)
                         {
-                            // Same-direction following, or full rule-following in Simulation mode
                             float headingDot = (float)(Math.Cos(v.Angle) * Math.Cos(o.Angle) + Math.Sin(v.Angle) * Math.Sin(o.Angle));
-                            if (headingDot > 0.35f || selectedMode == GameMode.Simulation)
-                                target = Math.Min(target, Math.Max(0f, (dx - gap) * 6f));
+                            if (headingDot > 0.30f || selectedMode == GameMode.Simulation)
+                                target = Math.Min(target, Math.Max(0f, (dx - minGap) * 6f));
                         }
                     }
                 }
@@ -1349,18 +1543,25 @@ namespace IntersectionControllerPC
                 if (v.Speed < 8f && v.Kind != VehicleKind.Train)
                 {
                     v.WaitTime += dt;
+                    if (!v.Honked && v.WaitTime >= v.MaxPatience * 0.65f && selectedMode != GameMode.Simulation)
+                    {
+                        v.Honked = true;
+                        SoundBank.PlayHorn();
+                    }
                     if (selectedMode != GameMode.Simulation && v.WaitTime >= v.MaxPatience)
                     {
                         ended = true;
                         won = false;
                         endReason = "A waiting driver lost all patience at a red light!";
                         SaveHighScore(activeMap.Id, selectedMode, score);
+                        SoundBank.PlayCrash();
                         return;
                     }
                 }
                 else
                 {
                     v.WaitTime = Math.Max(0f, v.WaitTime - dt * 2.2f);
+                    if (v.WaitTime < 2f) v.Honked = false;
                 }
 
                 // Advance along route edges
@@ -1395,6 +1596,7 @@ namespace IntersectionControllerPC
                         ended = true;
                         won = true;
                         endReason = "Level Passed! Target score achieved!";
+                        SoundBank.PlayWin();
                         return;
                     }
                 }
@@ -1413,6 +1615,7 @@ namespace IntersectionControllerPC
                 {
                     Vehicle va = vehicles[a];
                     if (va.Crashed) continue;
+                    RoadEdge ea = va.Route[va.RouteIndex];
                     float ca = (float)Math.Cos(va.Angle);
                     float sa = (float)Math.Sin(va.Angle);
                     for (int b = a + 1; b < vehicles.Count; b++)
@@ -1420,6 +1623,10 @@ namespace IntersectionControllerPC
                         Vehicle vb = vehicles[b];
                         if (vb.Crashed) continue;
                         if (va.Kind == VehicleKind.Train && vb.Kind == VehicleKind.Train) continue;
+
+                        RoadEdge eb = vb.Route[vb.RouteIndex];
+                        // Vehicles on the same edge, consecutive connected edges, or diverging from the same approach port follow in-lane rather than colliding
+                        if (ea == eb || ea.To == eb.From || eb.To == ea.From || ea.From == eb.From) continue;
 
                         float rx = vb.Pos.X - va.Pos.X;
                         float ry = vb.Pos.Y - va.Pos.Y;
@@ -1429,14 +1636,12 @@ namespace IntersectionControllerPC
                         float limY = (va.Width + vb.Width) * 0.42f;
                         if (Math.Abs(dx) < limX && Math.Abs(dy) < limY)
                         {
-                            // Ignore minor overlap when travelling on identical edge
-                            if (va.Route[va.RouteIndex] == vb.Route[vb.RouteIndex]) continue;
-
                             va.Crashed = true; va.CrashTimer = 2.4f;
                             vb.Crashed = true; vb.CrashTimer = 2.4f;
                             crashes++;
                             flash = 0.38f;
                             shake = 14f;
+                            SoundBank.PlayCrash();
                             SpawnSparks((va.Pos.X + vb.Pos.X) * 0.5f, (va.Pos.Y + vb.Pos.Y) * 0.5f);
 
                             if (selectedMode == GameMode.HighScore || crashes >= 3)
@@ -1698,8 +1903,16 @@ namespace IntersectionControllerPC
 
             if (screen == ScreenState.Playing)
             {
-                if (e.KeyCode == Keys.Space) FlipAllSignals();
-                else if (e.KeyCode == Keys.X) SetAllSignalsRed();
+                if (e.KeyCode == Keys.Space) { FlipAllSignals(); SoundBank.PlayClick(); }
+                else if (e.KeyCode == Keys.X) { SetAllSignalsRed(); SoundBank.PlayClick(); }
+                else if (e.KeyCode == Keys.A)
+                {
+                    autoPhases = !autoPhases;
+                    if (autoPhases) { autoPhaseStep = 0; autoPhaseTimer = 5.5f; ApplyAutoPhaseAxis(true); }
+                    SoundBank.PlayClick();
+                    RebuildUi();
+                }
+                else if (e.KeyCode == Keys.M) { SoundBank.Muted = !SoundBank.Muted; RebuildUi(); }
                 else if (e.KeyCode == Keys.N) nightTarget = nightTarget > 0.5f ? 0f : 1f;
                 else if (e.KeyCode == Keys.W) raining = !raining;
                 else if (e.KeyCode == Keys.P) { paused = !paused; RebuildUi(); }
