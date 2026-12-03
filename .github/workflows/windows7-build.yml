@@ -24,17 +24,40 @@ jobs:
 
     steps:
       - name: Check out repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up JDK 8
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: '8'
+          problem-matcher: true
 
       - name: Build desktop JAR
-        shell: cmd
-        run: windows7-port\build.bat
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Set-Location 'windows7-port'
+          java -version
+          javac -version
+          if (Test-Path 'build/classes') {
+            Remove-Item 'build/classes' -Recurse -Force
+          }
+          New-Item -ItemType Directory -Force -Path 'build/classes', 'release' | Out-Null
+          $sources = @(
+            Get-ChildItem 'src/main/java' -Recurse -Filter '*.java' |
+              Sort-Object FullName |
+              ForEach-Object { $_.FullName }
+          )
+          & javac -encoding UTF-8 -source 1.8 -target 1.8 -Xlint:-options -d build/classes $sources
+          if ($LASTEXITCODE -ne 0) {
+            throw "javac failed with exit code $LASTEXITCODE."
+          }
+          Copy-Item 'src/main/resources/*' 'build/classes' -Recurse -Force
+          & jar cfe release/IntersectionController.jar intersection.controller.IntersectionController -C build/classes .
+          if ($LASTEXITCODE -ne 0) {
+            throw "jar failed with exit code $LASTEXITCODE."
+          }
 
       - name: Verify all maps and simulations
         shell: cmd
@@ -70,7 +93,7 @@ jobs:
           Compress-Archive -LiteralPath $files -DestinationPath $zip -CompressionLevel Optimal
 
       - name: Upload Windows 7 package
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: IntersectionController-Windows7
           path: |
