@@ -1,22 +1,24 @@
-// Intersection Controller — Native Windows PC Edition (Windows 7 / 10 / 11)
-// Original, 100% ad-free offline implementation.
-// Compiles with built-in .NET Framework csc.exe (zero external dependencies).
+// Intersection Controller — Original Clean-Room Windows PC Edition (Win 7 / 10 / 11)
+// 100% original code & procedural vector graphics. Zero ads, zero network, offline.
+// Compiles with built-in .NET Framework csc.exe into a single standalone .exe.
 
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
+using System.Globalization;
 using System.IO;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Windows.Forms;
 
 [assembly: AssemblyTitle("Intersection Controller")]
-[assembly: AssemblyDescription("Intersection Controller — Ad-Free Windows PC Edition")]
-[assembly: AssemblyProduct("Intersection Controller")]
-[assembly: AssemblyVersion("1.22.1.0")]
-[assembly: AssemblyFileVersion("1.22.1.0")]
+[assembly: AssemblyDescription("Intersection Controller — Original Ad-Free Windows PC Edition")]
+[assembly: AssemblyProduct("Intersection Controller PC")]
+[assembly: AssemblyVersion("2.0.0.0")]
+[assembly: AssemblyFileVersion("2.0.0.0")]
 
 namespace IntersectionControllerPC
 {
@@ -31,571 +33,1174 @@ namespace IntersectionControllerPC
             try { SetProcessDPIAware(); } catch { }
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
-            Application.Run(new GameForm());
+            Application.Run(new MainForm());
         }
     }
 
-    public sealed class GameForm : Form
+    public enum ScreenState { Menu, LevelSelect, Playing, Editor }
+    public enum GameMode { Target = 0, HighScore = 1, Simulation = 2 }
+    public enum VehicleKind { Car, Taxi, Bus, Truck, Emergency, Train }
+    public enum SignalColor { Red, Yellow, Green }
+
+    public sealed class RoadNode
     {
-        private const float W = 960f;
-        private const float H = 600f;
-        private const float CX = W / 2f;
-        private const float CY = H / 2f;
-        private const float ROAD = 46f;
-        private const float LANE = 23f;
-        private const float CAR_L = 26f;
-        private const float CAR_W = 13f;
-        private const float MAX_SPEED = 140f;
-        private const float ACCEL = 320f;
-        private const float DECEL = 540f;
-        private const float YELLOW_TIME = 1.4f;
-        private const int MAX_CRASHES = 3;
-        private const int POOL = 48;
+        public int Id;
+        public float X;
+        public float Y;
+        public bool IsSpawn;
+        public bool IsSink;
+        public bool IsRail;
+    }
 
-        private sealed class Car
+    public sealed class RoadEdge
+    {
+        public int Id;
+        public int From;
+        public int To;
+        public float CtrlX;
+        public float CtrlY;
+        public bool HasCurve;
+        public bool IsRail;
+        public bool HasSignal;
+        public SignalColor Signal = SignalColor.Green;
+        public SignalColor NextSignal = SignalColor.Green;
+        public float SignalTimer;
+        public List<PointF> Samples = new List<PointF>();
+        public float[] Cum;
+        public float Length;
+        public PointF SignalPos;
+
+        public void RebuildGeometry(Dictionary<int, RoadNode> nodes)
         {
-            public int Dir;
-            public string Turn;
-            public List<PointF> Pts;
-            public float[] Cum;
-            public float Len;
-            public float StopS;
-            public float S;
-            public float Speed;
-            public float Angle;
-            public bool Braking;
-            public bool Active;
-            public Color BodyColor;
-            public PointF Pos;
+            Samples.Clear();
+            RoadNode a = nodes[From];
+            RoadNode b = nodes[To];
+            if (!HasCurve)
+            {
+                Samples.Add(new PointF(a.X, a.Y));
+                Samples.Add(new PointF(b.X, b.Y));
+            }
+            else
+            {
+                int steps = 16;
+                for (int i = 0; i <= steps; i++)
+                {
+                    float t = i / (float)steps;
+                    float u = 1f - t;
+                    Samples.Add(new PointF(
+                        u * u * a.X + 2f * u * t * CtrlX + t * t * b.X,
+                        u * u * a.Y + 2f * u * t * CtrlY + t * t * b.Y));
+                }
+            }
+            Cum = new float[Samples.Count];
+            for (int i = 1; i < Samples.Count; i++)
+            {
+                float dx = Samples[i].X - Samples[i - 1].X;
+                float dy = Samples[i].Y - Samples[i - 1].Y;
+                Cum[i] = Cum[i - 1] + (float)Math.Sqrt(dx * dx + dy * dy);
+            }
+            Length = Cum[Samples.Count - 1];
+            if (Length < 1f) Length = 1f;
+
+            // Place clickable traffic signal slightly before the end of the edge, offset to the right side
+            float sigS = Math.Max(0f, Length - 24f);
+            float ang;
+            PointF basePt = Eval(sigS, out ang);
+            float nx = -(float)Math.Sin(ang);
+            float ny = (float)Math.Cos(ang);
+            SignalPos = new PointF(basePt.X + nx * 18f, basePt.Y + ny * 18f);
         }
 
-        private sealed class Spark
+        public PointF Eval(float s, out float angle)
         {
-            public PointF P;
-            public PointF V;
-            public float Life;
-            public Color C;
+            if (s <= 0f)
+            {
+                angle = (float)Math.Atan2(Samples[1].Y - Samples[0].Y, Samples[1].X - Samples[0].X);
+                return Samples[0];
+            }
+            if (s >= Length)
+            {
+                int n = Samples.Count;
+                angle = (float)Math.Atan2(Samples[n - 1].Y - Samples[n - 2].Y, Samples[n - 1].X - Samples[n - 2].X);
+                return Samples[n - 1];
+            }
+            int idx = 1;
+            while (idx < Cum.Length - 1 && Cum[idx] < s) idx++;
+            float seg = Cum[idx] - Cum[idx - 1];
+            if (seg <= 0.0001f) seg = 1f;
+            float t = (s - Cum[idx - 1]) / seg;
+            angle = (float)Math.Atan2(Samples[idx].Y - Samples[idx - 1].Y, Samples[idx].X - Samples[idx - 1].X);
+            return new PointF(
+                Samples[idx - 1].X + (Samples[idx].X - Samples[idx - 1].X) * t,
+                Samples[idx - 1].Y + (Samples[idx].Y - Samples[idx - 1].Y) * t);
+        }
+    }
+
+    public sealed class MapDef
+    {
+        public string Id;
+        public string World;
+        public string Name;
+        public int TargetScore = 250;
+        public float TimeLimit = 120f;
+        public Dictionary<int, RoadNode> Nodes = new Dictionary<int, RoadNode>();
+        public List<RoadEdge> Edges = new List<RoadEdge>();
+
+        public RoadNode AddNode(int id, float x, float y, bool spawn, bool sink, bool rail)
+        {
+            RoadNode n = new RoadNode { Id = id, X = x, Y = y, IsSpawn = spawn, IsSink = sink, IsRail = rail };
+            Nodes[id] = n;
+            return n;
         }
 
-        private sealed class HudButton
+        public RoadEdge AddEdge(int from, int to, bool hasSignal, SignalColor initial)
         {
-            public string Id;
-            public RectangleF Rect;
-            public Func<string> Label;
-            public Action OnClick;
+            RoadEdge e = new RoadEdge
+            {
+                Id = Edges.Count + 1,
+                From = from,
+                To = to,
+                HasSignal = hasSignal,
+                Signal = initial,
+                NextSignal = initial,
+                IsRail = Nodes[from].IsRail && Nodes[to].IsRail
+            };
+            e.RebuildGeometry(Nodes);
+            Edges.Add(e);
+            return e;
         }
+
+        public RoadEdge AddCurvedEdge(int from, int to, float cx, float cy, bool hasSignal, SignalColor initial)
+        {
+            RoadEdge e = new RoadEdge
+            {
+                Id = Edges.Count + 1,
+                From = from,
+                To = to,
+                CtrlX = cx,
+                CtrlY = cy,
+                HasCurve = true,
+                HasSignal = hasSignal,
+                Signal = initial,
+                NextSignal = initial,
+                IsRail = Nodes[from].IsRail && Nodes[to].IsRail
+            };
+            e.RebuildGeometry(Nodes);
+            Edges.Add(e);
+            return e;
+        }
+    }
+
+    public sealed class Vehicle
+    {
+        public int Id;
+        public VehicleKind Kind;
+        public List<RoadEdge> Route = new List<RoadEdge>();
+        public int RouteIndex;
+        public float S;
+        public float Speed;
+        public float MaxSpeed;
+        public float Length;
+        public float Width;
+        public Color BodyColor;
+        public PointF Pos;
+        public float Angle;
+        public bool Braking;
+        public bool ManualStop;
+        public float WaitTime;
+        public float MaxPatience = 22f;
+        public bool Crashed;
+        public float CrashTimer;
+        public float StrobeTimer;
+    }
+
+    public sealed class Spark
+    {
+        public PointF P;
+        public PointF V;
+        public float Life;
+        public Color C;
+    }
+
+    public sealed class RainDrop
+    {
+        public float X;
+        public float Y;
+        public float Speed;
+    }
+
+    public sealed class UiBtn
+    {
+        public RectangleF Rect;
+        public string Text;
+        public Color Fill;
+        public Action Click;
+    }
+
+    public static class BuiltInMaps
+    {
+        private const float LANE = 18f;
+        private const float BOX = 40f;
+
+        // Helper that builds a complete 4-way signalized junction centered at (cx, cy)
+        // and returns its 8 boundary port nodes:
+        // [0]=W_in, [1]=W_out, [2]=N_in, [3]=N_out, [4]=E_in, [5]=E_out, [6]=S_in, [7]=S_out
+        private static int[] AddFourWayJunction(MapDef m, ref int nextId, float cx, float cy, bool nsGreenFirst)
+        {
+            int wIn = nextId++, wOut = nextId++;
+            int nIn = nextId++, nOut = nextId++;
+            int eIn = nextId++, eOut = nextId++;
+            int sIn = nextId++, sOut = nextId++;
+
+            m.AddNode(wIn, cx - BOX, cy + LANE, false, false, false);
+            m.AddNode(wOut, cx - BOX, cy - LANE, false, false, false);
+            m.AddNode(nIn, cx - LANE, cy - BOX, false, false, false);
+            m.AddNode(nOut, cx + LANE, cy - BOX, false, false, false);
+            m.AddNode(eIn, cx + BOX, cy - LANE, false, false, false);
+            m.AddNode(eOut, cx + BOX, cy + LANE, false, false, false);
+            m.AddNode(sIn, cx + LANE, cy + BOX, false, false, false);
+            m.AddNode(sOut, cx - LANE, cy + BOX, false, false, false);
+
+            // Interior straight & turning movements (no signals inside the box; signals sit on approaches)
+            // From West (wIn): straight -> eOut, right -> sOut, left -> nOut
+            m.AddEdge(wIn, eOut, false, SignalColor.Green);
+            m.AddCurvedEdge(wIn, sOut, cx - LANE, cy + LANE, false, SignalColor.Green);
+            m.AddCurvedEdge(wIn, nOut, cx + 4f, cy + 4f, false, SignalColor.Green);
+
+            // From North (nIn): straight -> sOut, right -> wOut, left -> eOut
+            m.AddEdge(nIn, sOut, false, SignalColor.Green);
+            m.AddCurvedEdge(nIn, wOut, cx - LANE, cy - LANE, false, SignalColor.Green);
+            m.AddCurvedEdge(nIn, eOut, cx - 4f, cy + 4f, false, SignalColor.Green);
+
+            // From East (eIn): straight -> wOut, right -> nOut, left -> sOut
+            m.AddEdge(eIn, wOut, false, SignalColor.Green);
+            m.AddCurvedEdge(eIn, nOut, cx + LANE, cy - LANE, false, SignalColor.Green);
+            m.AddCurvedEdge(eIn, sOut, cx - 4f, cy - 4f, false, SignalColor.Green);
+
+            // From South (sIn): straight -> nOut, right -> eOut, left -> wOut
+            m.AddEdge(sIn, nOut, false, SignalColor.Green);
+            m.AddCurvedEdge(sIn, eOut, cx + LANE, cy + LANE, false, SignalColor.Green);
+            m.AddCurvedEdge(sIn, wOut, cx + 4f, cy - 4f, false, SignalColor.Green);
+
+            return new int[] { wIn, wOut, nIn, nOut, eIn, eOut, sIn, sOut };
+        }
+
+        private static void CapWest(MapDef m, ref int id, int[] j, float len, SignalColor sig)
+        {
+            RoadNode pIn = m.Nodes[j[0]];
+            RoadNode pOut = m.Nodes[j[1]];
+            int sp = id++, sk = id++;
+            m.AddNode(sp, pIn.X - len, pIn.Y, true, false, false);
+            m.AddNode(sk, pOut.X - len, pOut.Y, false, true, false);
+            m.AddEdge(sp, j[0], true, sig);
+            m.AddEdge(j[1], sk, false, SignalColor.Green);
+        }
+
+        private static void CapNorth(MapDef m, ref int id, int[] j, float len, SignalColor sig)
+        {
+            RoadNode pIn = m.Nodes[j[2]];
+            RoadNode pOut = m.Nodes[j[3]];
+            int sp = id++, sk = id++;
+            m.AddNode(sp, pIn.X, pIn.Y - len, true, false, false);
+            m.AddNode(sk, pOut.X, pOut.Y - len, false, true, false);
+            m.AddEdge(sp, j[2], true, sig);
+            m.AddEdge(j[3], sk, false, SignalColor.Green);
+        }
+
+        private static void CapEast(MapDef m, ref int id, int[] j, float len, SignalColor sig)
+        {
+            RoadNode pIn = m.Nodes[j[4]];
+            RoadNode pOut = m.Nodes[j[5]];
+            int sp = id++, sk = id++;
+            m.AddNode(sp, pIn.X + len, pIn.Y, true, false, false);
+            m.AddNode(sk, pOut.X + len, pOut.Y, false, true, false);
+            m.AddEdge(sp, j[4], true, sig);
+            m.AddEdge(j[5], sk, false, SignalColor.Green);
+        }
+
+        private static void CapSouth(MapDef m, ref int id, int[] j, float len, SignalColor sig)
+        {
+            RoadNode pIn = m.Nodes[j[6]];
+            RoadNode pOut = m.Nodes[j[7]];
+            int sp = id++, sk = id++;
+            m.AddNode(sp, pIn.X, pIn.Y + len, true, false, false);
+            m.AddNode(sk, pOut.X, pOut.Y + len, false, true, false);
+            m.AddEdge(sp, j[6], true, sig);
+            m.AddEdge(j[7], sk, false, SignalColor.Green);
+        }
+
+        // Links East side of jLeft to West side of jRight with signalized approaches
+        private static void LinkHorizontal(MapDef m, int[] jLeft, int[] jRight, SignalColor sigEast, SignalColor sigWest)
+        {
+            m.AddEdge(jLeft[5], jRight[0], true, sigEast);
+            m.AddEdge(jRight[1], jLeft[4], true, sigWest);
+        }
+
+        // Links South side of jTop to North side of jBottom with signalized approaches
+        private static void LinkVertical(MapDef m, int[] jTop, int[] jBottom, SignalColor sigSouth, SignalColor sigNorth)
+        {
+            m.AddEdge(jTop[7], jBottom[2], true, sigSouth);
+            m.AddEdge(jBottom[3], jTop[6], true, sigNorth);
+        }
+
+        public static List<MapDef> CreateAll()
+        {
+            List<MapDef> list = new List<MapDef>();
+
+            // 1. Suburb — Maple Cross (classic 4-way)
+            {
+                MapDef m = new MapDef { Id = "sub1", World = "Suburb", Name = "1. Maple Cross", TargetScore = 200, TimeLimit = 110f };
+                int id = 1;
+                int[] j = AddFourWayJunction(m, ref id, 0f, 0f, false);
+                CapWest(m, ref id, j, 380f, SignalColor.Green);
+                CapEast(m, ref id, j, 380f, SignalColor.Green);
+                CapNorth(m, ref id, j, 260f, SignalColor.Red);
+                CapSouth(m, ref id, j, 260f, SignalColor.Red);
+                list.Add(m);
+            }
+
+            // 2. Suburb — Twin Elm Boulevard (2 coupled 4-way junctions)
+            {
+                MapDef m = new MapDef { Id = "sub2", World = "Suburb", Name = "2. Twin Elm Blvd", TargetScore = 280, TimeLimit = 130f };
+                int id = 1;
+                int[] jL = AddFourWayJunction(m, ref id, -190f, 0f, false);
+                int[] jR = AddFourWayJunction(m, ref id, 190f, 0f, false);
+                LinkHorizontal(m, jL, jR, SignalColor.Green, SignalColor.Green);
+                CapWest(m, ref id, jL, 280f, SignalColor.Green);
+                CapNorth(m, ref id, jL, 250f, SignalColor.Red);
+                CapSouth(m, ref id, jL, 250f, SignalColor.Red);
+                CapEast(m, ref id, jR, 280f, SignalColor.Green);
+                CapNorth(m, ref id, jR, 250f, SignalColor.Red);
+                CapSouth(m, ref id, jR, 250f, SignalColor.Red);
+                list.Add(m);
+            }
+
+            // 3. Suburb — Oak T-Corridor (North-South spine with dual junctions)
+            {
+                MapDef m = new MapDef { Id = "sub3", World = "Suburb", Name = "3. Oak Avenue", TargetScore = 300, TimeLimit = 135f };
+                int id = 1;
+                int[] jT = AddFourWayJunction(m, ref id, 0f, -150f, true);
+                int[] jB = AddFourWayJunction(m, ref id, 0f, 150f, true);
+                LinkVertical(m, jT, jB, SignalColor.Green, SignalColor.Green);
+                CapNorth(m, ref id, jT, 200f, SignalColor.Green);
+                CapWest(m, ref id, jT, 340f, SignalColor.Red);
+                CapEast(m, ref id, jT, 340f, SignalColor.Red);
+                CapSouth(m, ref id, jB, 200f, SignalColor.Green);
+                CapWest(m, ref id, jB, 340f, SignalColor.Red);
+                CapEast(m, ref id, jB, 340f, SignalColor.Red);
+                list.Add(m);
+            }
+
+            // 4. Downtown — Central 2x2 Grid (4 signalized intersections!)
+            {
+                MapDef m = new MapDef { Id = "dt1", World = "Downtown", Name = "4. Central Grid", TargetScore = 360, TimeLimit = 150f };
+                int id = 1;
+                int[] nw = AddFourWayJunction(m, ref id, -170f, -135f, false);
+                int[] ne = AddFourWayJunction(m, ref id, 170f, -135f, false);
+                int[] sw = AddFourWayJunction(m, ref id, -170f, 135f, false);
+                int[] se = AddFourWayJunction(m, ref id, 170f, 135f, false);
+                LinkHorizontal(m, nw, ne, SignalColor.Green, SignalColor.Green);
+                LinkHorizontal(m, sw, se, SignalColor.Green, SignalColor.Green);
+                LinkVertical(m, nw, sw, SignalColor.Red, SignalColor.Red);
+                LinkVertical(m, ne, se, SignalColor.Red, SignalColor.Red);
+                CapWest(m, ref id, nw, 240f, SignalColor.Green);
+                CapNorth(m, ref id, nw, 180f, SignalColor.Red);
+                CapNorth(m, ref id, ne, 180f, SignalColor.Red);
+                CapEast(m, ref id, ne, 240f, SignalColor.Green);
+                CapWest(m, ref id, sw, 240f, SignalColor.Green);
+                CapSouth(m, ref id, sw, 180f, SignalColor.Red);
+                CapSouth(m, ref id, se, 180f, SignalColor.Red);
+                CapEast(m, ref id, se, 240f, SignalColor.Green);
+                list.Add(m);
+            }
+
+            // 5. Downtown — Triple Arterial (3 intersections in a downtown corridor)
+            {
+                MapDef m = new MapDef { Id = "dt2", World = "Downtown", Name = "5. Broadway Triple", TargetScore = 380, TimeLimit = 150f };
+                int id = 1;
+                int[] j1 = AddFourWayJunction(m, ref id, -280f, 0f, false);
+                int[] j2 = AddFourWayJunction(m, ref id, 0f, 0f, false);
+                int[] j3 = AddFourWayJunction(m, ref id, 280f, 0f, false);
+                LinkHorizontal(m, j1, j2, SignalColor.Green, SignalColor.Green);
+                LinkHorizontal(m, j2, j3, SignalColor.Green, SignalColor.Green);
+                CapWest(m, ref id, j1, 210f, SignalColor.Green);
+                CapNorth(m, ref id, j1, 250f, SignalColor.Red);
+                CapSouth(m, ref id, j1, 250f, SignalColor.Red);
+                CapNorth(m, ref id, j2, 250f, SignalColor.Red);
+                CapSouth(m, ref id, j2, 250f, SignalColor.Red);
+                CapEast(m, ref id, j3, 210f, SignalColor.Green);
+                CapNorth(m, ref id, j3, 250f, SignalColor.Red);
+                CapSouth(m, ref id, j3, 250f, SignalColor.Red);
+                list.Add(m);
+            }
+
+            // 6. Industrial — Harbor Rail Crossing (4-way + live train line!)
+            {
+                MapDef m = new MapDef { Id = "ind1", World = "Industrial", Name = "6. Harbor Rail Line", TargetScore = 320, TimeLimit = 140f };
+                int id = 1;
+                int[] jL = AddFourWayJunction(m, ref id, -180f, 0f, false);
+                int[] jR = AddFourWayJunction(m, ref id, 180f, 0f, false);
+                LinkHorizontal(m, jL, jR, SignalColor.Green, SignalColor.Green);
+                CapWest(m, ref id, jL, 260f, SignalColor.Green);
+                CapNorth(m, ref id, jL, 250f, SignalColor.Red);
+                CapSouth(m, ref id, jL, 250f, SignalColor.Red);
+                CapEast(m, ref id, jR, 260f, SignalColor.Green);
+                CapNorth(m, ref id, jR, 250f, SignalColor.Red);
+                CapSouth(m, ref id, jR, 250f, SignalColor.Red);
+
+                // Dedicated North-South rail track right between the two junctions (x = 0)
+                int rSp = id++, rMid1 = id++, rMid2 = id++, rSk = id++;
+                m.AddNode(rSp, 0f, -340f, true, false, true);
+                m.AddNode(rMid1, 0f, -65f, false, false, true);
+                m.AddNode(rMid2, 0f, 65f, false, false, true);
+                m.AddNode(rSk, 0f, 340f, false, true, true);
+                m.AddEdge(rSp, rMid1, false, SignalColor.Green);
+                m.AddEdge(rMid1, rMid2, false, SignalColor.Green);
+                m.AddEdge(rMid2, rSk, false, SignalColor.Green);
+                list.Add(m);
+            }
+
+            // 7. Industrial — Staggered Freight Yard
+            {
+                MapDef m = new MapDef { Id = "ind2", World = "Industrial", Name = "7. Freight Depot", TargetScore = 360, TimeLimit = 150f };
+                int id = 1;
+                int[] jA = AddFourWayJunction(m, ref id, -180f, -110f, false);
+                int[] jB = AddFourWayJunction(m, ref id, 180f, 110f, false);
+                // S-curve arterial connecting jA East to jB West
+                m.AddCurvedEdge(jA[5], jB[0], 0f, -110f, true, SignalColor.Green);
+                m.AddCurvedEdge(jB[1], jA[4], 0f, 110f, true, SignalColor.Green);
+                CapWest(m, ref id, jA, 250f, SignalColor.Green);
+                CapNorth(m, ref id, jA, 190f, SignalColor.Red);
+                CapSouth(m, ref id, jA, 290f, SignalColor.Red);
+                CapEast(m, ref id, jB, 250f, SignalColor.Green);
+                CapNorth(m, ref id, jB, 290f, SignalColor.Red);
+                CapSouth(m, ref id, jB, 190f, SignalColor.Red);
+                list.Add(m);
+            }
+
+            // 8. Highway — Diamond Interchange + Dual Rail
+            {
+                MapDef m = new MapDef { Id = "hwy1", World = "Highway", Name = "8. Metro Interchange", TargetScore = 440, TimeLimit = 165f };
+                int id = 1;
+                int[] nw = AddFourWayJunction(m, ref id, -210f, -130f, false);
+                int[] ne = AddFourWayJunction(m, ref id, 210f, -130f, false);
+                int[] sw = AddFourWayJunction(m, ref id, -210f, 130f, false);
+                int[] se = AddFourWayJunction(m, ref id, 210f, 130f, false);
+                LinkHorizontal(m, nw, ne, SignalColor.Green, SignalColor.Green);
+                LinkHorizontal(m, sw, se, SignalColor.Green, SignalColor.Green);
+                LinkVertical(m, nw, sw, SignalColor.Red, SignalColor.Red);
+                LinkVertical(m, ne, se, SignalColor.Red, SignalColor.Red);
+                CapWest(m, ref id, nw, 230f, SignalColor.Green);
+                CapNorth(m, ref id, nw, 180f, SignalColor.Red);
+                CapNorth(m, ref id, ne, 180f, SignalColor.Red);
+                CapEast(m, ref id, ne, 230f, SignalColor.Green);
+                CapWest(m, ref id, sw, 230f, SignalColor.Green);
+                CapSouth(m, ref id, sw, 180f, SignalColor.Red);
+                CapSouth(m, ref id, se, 180f, SignalColor.Red);
+                CapEast(m, ref id, se, 230f, SignalColor.Green);
+
+                // Central rail line
+                int r1 = id++, r2 = id++;
+                m.AddNode(r1, 0f, -340f, true, false, true);
+                m.AddNode(r2, 0f, 340f, false, true, true);
+                m.AddEdge(r1, r2, false, SignalColor.Green);
+                list.Add(m);
+            }
+
+            return list;
+        }
+    }
+
+    public sealed class MainForm : Form
+    {
+        private const float VIEW_W = 1080f;
+        private const float VIEW_H = 680f;
+
+        private readonly List<MapDef> allMaps;
+        private readonly List<MapDef> customMaps = new List<MapDef>();
+        private readonly List<Vehicle> vehicles = new List<Vehicle>();
+        private readonly List<Spark> sparks = new List<Spark>();
+        private readonly List<RainDrop> rainDrops = new List<RainDrop>();
+        private readonly List<UiBtn> uiButtons = new List<UiBtn>();
+        private readonly Dictionary<int, List<RoadEdge>> outgoing = new Dictionary<int, List<RoadEdge>>();
+        private readonly HashSet<int> swipedSignals = new HashSet<int>();
+        private readonly Random rng = new Random();
+        private readonly Stopwatch clock = new Stopwatch();
+        private readonly Timer timer = new Timer();
+
+        private ScreenState screen = ScreenState.Menu;
+        private GameMode selectedMode = GameMode.HighScore;
+        private MapDef activeMap;
+        private Vehicle inspectedVehicle;
+
+        // Camera pan & zoom in world coords (0,0 = map center)
+        private float camX;
+        private float camY;
+        private float camZoom = 1f;
+        private bool rightDragging;
+        private Point lastMousePx;
+        private bool leftSwiping;
+        private PointF mouseUi;
+        private PointF mouseWorld;
+
+        // Simulation state
+        private double lastSec;
+        private int nextVehicleId = 1;
+        private int score;
+        private int crashes;
+        private float elapsed;
+        private float spawnTimer = 0.5f;
+        private float trainTimer = 14f;
+        private float trafficScale = 1.0f;
+        private float night;
+        private float nightTarget;
+        private bool raining;
+        private bool paused;
+        private bool ended;
+        private bool won;
+        private string endReason = "";
+        private float flash;
+        private float shake;
+
+        // Editor state
+        private MapDef editorMap;
+        private int editorSelectedNode = -1;
+        private string editorStatus = "Left-click empty space: add Node  |  Click two nodes: connect Road  |  Right-click signal/edge: toggle Traffic Light";
+
+        // Fonts
+        private readonly Font fHero = new Font("Segoe UI", 26f, FontStyle.Bold);
+        private readonly Font fSub = new Font("Segoe UI", 12f, FontStyle.Regular);
+        private readonly Font fCardTitle = new Font("Segoe UI", 12f, FontStyle.Bold);
+        private readonly Font fHud = new Font("Segoe UI", 10.5f, FontStyle.Bold);
+        private readonly Font fSmall = new Font("Segoe UI", 9f, FontStyle.Regular);
+        private readonly Font fBtn = new Font("Segoe UI", 9.5f, FontStyle.Bold);
 
         private static readonly Color[] CarPalette = new Color[]
         {
             Color.FromArgb(231, 76, 60),
             Color.FromArgb(52, 152, 219),
-            Color.FromArgb(241, 196, 15),
             Color.FromArgb(46, 204, 113),
             Color.FromArgb(155, 89, 182),
             Color.FromArgb(230, 126, 34),
             Color.FromArgb(236, 240, 241),
-            Color.FromArgb(26, 188, 156)
+            Color.FromArgb(26, 188, 156),
+            Color.FromArgb(192, 57, 43)
         };
 
-        private readonly List<Car> cars = new List<Car>();
-        private readonly List<Spark> sparks = new List<Spark>();
-        private readonly List<HudButton> hudButtons = new List<HudButton>();
-        private readonly PointF[] lightPos = new PointF[4];
-        private readonly string[] lightAxis = new string[4];
-        private readonly Random rng = new Random();
-        private readonly Stopwatch clock = new Stopwatch();
-        private readonly Timer loopTimer = new Timer();
-
-        private double lastSec;
-        private int score;
-        private int best;
-        private int crashes;
-        private int level = 1;
-        private float elapsed;
-        private float spawnTimer = 0.4f;
-        private float spawnInterval = 1.6f;
-        private bool running;
-        private bool paused;
-        private bool gameOver;
-        private bool autoMode;
-        private string axis = "EW";
-        private string phase = "green";
-        private float phaseTimer;
-        private float autoTimer = 6f;
-        private float night;
-        private float nightTarget;
-        private bool nightAuto = true;
-        private float nightTimer;
-        private float shake;
-        private float flash;
-
-        private RectangleF overlayButtonRect = new RectangleF(CX - 80f, CY + 62f, 160f, 38f);
-        private PointF mouseWorld = new PointF(-999f, -999f);
-
-        private readonly Font hudFont = new Font("Segoe UI", 10.5f, FontStyle.Bold);
-        private readonly Font btnFont = new Font("Segoe UI", 9f, FontStyle.Bold);
-        private readonly Font hintFont = new Font("Segoe UI", 8.5f, FontStyle.Regular);
-        private readonly Font titleFont = new Font("Segoe UI", 20f, FontStyle.Bold);
-        private readonly Font bodyFont = new Font("Segoe UI", 10.5f, FontStyle.Regular);
-
-        public GameForm()
+        public MainForm()
         {
             Text = "Intersection Controller — Windows PC Edition (Ad-Free)";
-            ClientSize = new Size((int)W, (int)H);
-            MinimumSize = new Size(680, 460);
+            ClientSize = new Size((int)VIEW_W, (int)VIEW_H);
+            MinimumSize = new Size(820, 540);
             StartPosition = FormStartPosition.CenterScreen;
-            BackColor = Color.FromArgb(24, 42, 24);
+            BackColor = Color.FromArgb(18, 24, 32);
             DoubleBuffered = true;
             KeyPreview = true;
 
-            for (int i = 0; i < POOL; i++)
-                cars.Add(new Car());
+            allMaps = BuiltInMaps.CreateAll();
+            LoadCustomMaps();
+            InitRain();
+            RebuildUi();
 
-            lightPos[0] = new PointF(CX - ROAD - 24f, CY - ROAD - 24f); lightAxis[0] = "NS";
-            lightPos[1] = new PointF(CX + ROAD + 24f, CY - ROAD - 24f); lightAxis[1] = "EW";
-            lightPos[2] = new PointF(CX - ROAD - 24f, CY + ROAD + 24f); lightAxis[2] = "EW";
-            lightPos[3] = new PointF(CX + ROAD + 24f, CY + ROAD + 24f); lightAxis[3] = "NS";
-
-            InitHudButtons();
-            best = LoadBestScore();
-
-            KeyDown += OnGameKeyDown;
-            MouseDown += OnGameMouseDown;
-            MouseMove += OnGameMouseMove;
+            MouseDown += OnMouseDownHandler;
+            MouseMove += OnMouseMoveHandler;
+            MouseUp += OnMouseUpHandler;
+            MouseWheel += OnMouseWheelHandler;
+            KeyDown += OnKeyDownHandler;
             Resize += delegate { Invalidate(); };
 
             clock.Start();
             lastSec = clock.Elapsed.TotalSeconds;
-            loopTimer.Interval = 15;
-            loopTimer.Tick += OnTick;
-            loopTimer.Start();
+            timer.Interval = 15;
+            timer.Tick += OnTick;
+            timer.Start();
         }
 
-        private void InitHudButtons()
+        private void InitRain()
         {
-            hudButtons.Add(new HudButton
+            for (int i = 0; i < 90; i++)
             {
-                Id = "switch",
-                Rect = new RectangleF(14f, 40f, 148f, 28f),
-                Label = delegate { return "Switch Lights (Space)"; },
-                OnClick = delegate { if (running && !paused) SwitchLights(); }
-            });
-            hudButtons.Add(new HudButton
-            {
-                Id = "auto",
-                Rect = new RectangleF(170f, 40f, 112f, 28f),
-                Label = delegate { return "Auto (A): " + (autoMode ? "ON" : "OFF"); },
-                OnClick = delegate { autoMode = !autoMode; if (autoMode) autoTimer = 3f; }
-            });
-            hudButtons.Add(new HudButton
-            {
-                Id = "night",
-                Rect = new RectangleF(290f, 40f, 112f, 28f),
-                Label = delegate { return nightTarget > 0.5f ? "Day Mode (N)" : "Night Mode (N)"; },
-                OnClick = delegate { nightAuto = false; nightTarget = nightTarget > 0.5f ? 0f : 1f; }
-            });
-            hudButtons.Add(new HudButton
-            {
-                Id = "pause",
-                Rect = new RectangleF(410f, 40f, 102f, 28f),
-                Label = delegate { return paused ? "Resume (P)" : "Pause (P)"; },
-                OnClick = delegate { if (running) paused = !paused; }
-            });
-            hudButtons.Add(new HudButton
-            {
-                Id = "restart",
-                Rect = new RectangleF(520f, 40f, 102f, 28f),
-                Label = delegate { return "Restart (R)"; },
-                OnClick = delegate { StartGame(); }
-            });
+                rainDrops.Add(new RainDrop
+                {
+                    X = (float)rng.NextDouble() * VIEW_W,
+                    Y = (float)rng.NextDouble() * VIEW_H,
+                    Speed = 380f + (float)rng.NextDouble() * 220f
+                });
+            }
         }
 
-        private static string BestScorePath()
+        private static string SaveDir()
         {
-            string root = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-            if (string.IsNullOrEmpty(root)) root = Path.GetTempPath();
-            return Path.Combine(root, "IntersectionController", "best_score.txt");
+            string baseDir = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            if (string.IsNullOrEmpty(baseDir)) baseDir = Path.GetTempPath();
+            string dir = Path.Combine(baseDir, "IntersectionControllerPC");
+            try { if (!Directory.Exists(dir)) Directory.CreateDirectory(dir); } catch { }
+            return dir;
         }
 
-        private static int LoadBestScore()
+        private int GetHighScore(string mapId, GameMode mode)
         {
             try
             {
-                string p = BestScorePath();
-                if (File.Exists(p))
+                string f = Path.Combine(SaveDir(), "hs_" + mapId + "_" + (int)mode + ".txt");
+                if (File.Exists(f))
                 {
                     int v;
-                    if (int.TryParse(File.ReadAllText(p).Trim(), out v) && v >= 0)
-                        return v;
+                    if (int.TryParse(File.ReadAllText(f).Trim(), out v)) return v;
                 }
             }
             catch { }
             return 0;
         }
 
-        private static void SaveBestScore(int v)
+        private void SaveHighScore(string mapId, GameMode mode, int val)
         {
             try
             {
-                string p = BestScorePath();
-                string dir = Path.GetDirectoryName(p);
-                if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
-                    Directory.CreateDirectory(dir);
-                File.WriteAllText(p, v.ToString());
+                int prev = GetHighScore(mapId, mode);
+                if (val > prev)
+                    File.WriteAllText(Path.Combine(SaveDir(), "hs_" + mapId + "_" + (int)mode + ".txt"), val.ToString());
             }
             catch { }
         }
 
-        private PointF ClientToWorld(Point pt)
+        private void SaveCustomMap(MapDef m)
         {
-            float scale, ox, oy;
-            ComputeViewport(out scale, out ox, out oy);
-            return new PointF((pt.X - ox) / scale, (pt.Y - oy) / scale);
+            try
+            {
+                StringBuilder sb = new StringBuilder();
+                sb.AppendLine("NAME|" + m.Name);
+                foreach (RoadNode n in m.Nodes.Values)
+                {
+                    sb.AppendLine(string.Format(CultureInfo.InvariantCulture,
+                        "NODE|{0}|{1:F1}|{2:F1}|{3}|{4}", n.Id, n.X, n.Y, n.IsSpawn ? 1 : 0, n.IsSink ? 1 : 0));
+                }
+                foreach (RoadEdge e in m.Edges)
+                {
+                    sb.AppendLine(string.Format(CultureInfo.InvariantCulture,
+                        "EDGE|{0}|{1}|{2}|{3}", e.From, e.To, e.HasSignal ? 1 : 0, (int)e.Signal));
+                }
+                string file = Path.Combine(SaveDir(), m.Id + ".icmap");
+                File.WriteAllText(file, sb.ToString());
+            }
+            catch { }
         }
 
-        private void ComputeViewport(out float scale, out float ox, out float oy)
+        private void LoadCustomMaps()
+        {
+            customMaps.Clear();
+            try
+            {
+                string[] files = Directory.GetFiles(SaveDir(), "*.icmap");
+                foreach (string f in files)
+                {
+                    MapDef m = new MapDef
+                    {
+                        Id = Path.GetFileNameWithoutExtension(f),
+                        World = "Custom",
+                        Name = "Custom Map",
+                        TargetScore = 200,
+                        TimeLimit = 120f
+                    };
+                    string[] lines = File.ReadAllLines(f);
+                    foreach (string raw in lines)
+                    {
+                        string[] p = raw.Split('|');
+                        if (p.Length >= 2 && p[0] == "NAME") m.Name = p[1];
+                        else if (p.Length >= 6 && p[0] == "NODE")
+                        {
+                            m.AddNode(
+                                int.Parse(p[1], CultureInfo.InvariantCulture),
+                                float.Parse(p[2], CultureInfo.InvariantCulture),
+                                float.Parse(p[3], CultureInfo.InvariantCulture),
+                                p[4] == "1", p[5] == "1", false);
+                        }
+                        else if (p.Length >= 5 && p[0] == "EDGE")
+                        {
+                            int from = int.Parse(p[1], CultureInfo.InvariantCulture);
+                            int to = int.Parse(p[2], CultureInfo.InvariantCulture);
+                            if (m.Nodes.ContainsKey(from) && m.Nodes.ContainsKey(to))
+                                m.AddEdge(from, to, p[3] == "1", (SignalColor)int.Parse(p[4], CultureInfo.InvariantCulture));
+                        }
+                    }
+                    if (m.Nodes.Count >= 2 && m.Edges.Count >= 1)
+                        customMaps.Add(m);
+                }
+            }
+            catch { }
+        }
+
+        private void ComputeUiViewport(out float scale, out float ox, out float oy)
         {
             float cw = Math.Max(1, ClientSize.Width);
             float ch = Math.Max(1, ClientSize.Height);
-            scale = Math.Min(cw / W, ch / H);
-            ox = (cw - W * scale) * 0.5f;
-            oy = (ch - H * scale) * 0.5f;
+            scale = Math.Min(cw / VIEW_W, ch / VIEW_H);
+            ox = (cw - VIEW_W * scale) * 0.5f;
+            oy = (ch - VIEW_H * scale) * 0.5f;
         }
 
-        private void OnGameMouseMove(object sender, MouseEventArgs e)
+        private PointF ScreenToUi(Point p)
         {
-            mouseWorld = ClientToWorld(e.Location);
+            float s, ox, oy;
+            ComputeUiViewport(out s, out ox, out oy);
+            return new PointF((p.X - ox) / s, (p.Y - oy) / s);
         }
 
-        private void OnGameMouseDown(object sender, MouseEventArgs e)
+        private PointF UiToWorld(PointF u)
         {
-            if (e.Button != MouseButtons.Left) return;
-            PointF w = ClientToWorld(e.Location);
-
-            if (!running)
-            {
-                if (overlayButtonRect.Contains(w))
-                    StartGame();
-                return;
-            }
-
-            foreach (HudButton b in hudButtons)
-            {
-                if (b.Rect.Contains(w))
-                {
-                    b.OnClick();
-                    return;
-                }
-            }
-
-            if (!paused)
-            {
-                for (int i = 0; i < 4; i++)
-                {
-                    float dx = w.X - lightPos[i].X;
-                    float dy = w.Y - lightPos[i].Y;
-                    if (Math.Abs(dx) <= 24f && Math.Abs(dy) <= 24f)
-                    {
-                        SwitchLights();
-                        return;
-                    }
-                }
-            }
-        }
-
-        private void OnGameKeyDown(object sender, KeyEventArgs e)
-        {
-            if (e.KeyCode == Keys.Space)
-            {
-                if (!running) StartGame();
-                else if (!paused) SwitchLights();
-            }
-            else if (e.KeyCode == Keys.Enter && !running)
-            {
-                StartGame();
-            }
-            else if (e.KeyCode == Keys.A)
-            {
-                autoMode = !autoMode;
-                if (autoMode) autoTimer = 3f;
-            }
-            else if (e.KeyCode == Keys.N)
-            {
-                nightAuto = false;
-                nightTarget = nightTarget > 0.5f ? 0f : 1f;
-            }
-            else if (e.KeyCode == Keys.P && running)
-            {
-                paused = !paused;
-            }
-            else if (e.KeyCode == Keys.R)
-            {
-                StartGame();
-            }
-            else if (e.KeyCode == Keys.F11)
-            {
-                if (FormBorderStyle == FormBorderStyle.None)
-                {
-                    FormBorderStyle = FormBorderStyle.Sizable;
-                    WindowState = FormWindowState.Normal;
-                }
-                else
-                {
-                    FormBorderStyle = FormBorderStyle.None;
-                    WindowState = FormWindowState.Maximized;
-                }
-            }
-            else if (e.KeyCode == Keys.Escape && FormBorderStyle == FormBorderStyle.None)
-            {
-                FormBorderStyle = FormBorderStyle.Sizable;
-                WindowState = FormWindowState.Normal;
-            }
-        }
-
-        private static PointF SpawnPoint(int dir)
-        {
-            switch (dir)
-            {
-                case 0: return new PointF(-40f, CY + LANE);      // Eastbound (from West)
-                case 1: return new PointF(CX - LANE, -40f);      // Southbound (from North)
-                case 2: return new PointF(W + 40f, CY - LANE);   // Westbound (from East)
-                default: return new PointF(CX + LANE, H + 40f);  // Northbound (from South)
-            }
-        }
-
-        private static PointF EdgePoint(int dir)
-        {
-            switch (dir)
-            {
-                case 0: return new PointF(CX - ROAD, CY + LANE);
-                case 1: return new PointF(CX - LANE, CY - ROAD);
-                case 2: return new PointF(CX + ROAD, CY - LANE);
-                default: return new PointF(CX + LANE, CY + ROAD);
-            }
-        }
-
-        private static PointF ExitPoint(int dir, string turn)
-        {
-            if (turn == "straight")
-            {
-                switch (dir)
-                {
-                    case 0: return new PointF(W + 40f, CY + LANE);
-                    case 1: return new PointF(CX - LANE, H + 40f);
-                    case 2: return new PointF(-40f, CY - LANE);
-                    default: return new PointF(CX + LANE, -40f);
-                }
-            }
-            if (turn == "right")
-            {
-                switch (dir)
-                {
-                    case 0: return new PointF(CX - LANE, H + 40f);   // E -> S
-                    case 1: return new PointF(-40f, CY - LANE);      // S -> W
-                    case 2: return new PointF(CX + LANE, -40f);      // W -> N
-                    default: return new PointF(W + 40f, CY + LANE);  // N -> E
-                }
-            }
-            switch (dir)
-            {
-                case 0: return new PointF(CX + LANE, -40f);      // E -> N
-                case 1: return new PointF(W + 40f, CY + LANE);   // S -> E
-                case 2: return new PointF(CX - LANE, H + 40f);   // W -> S
-                default: return new PointF(-40f, CY - LANE);     // N -> W
-            }
-        }
-
-        private static List<PointF> Bezier(PointF p0, PointF p1, PointF p2, int n)
-        {
-            List<PointF> pts = new List<PointF>(n + 1);
-            for (int i = 0; i <= n; i++)
-            {
-                float t = i / (float)n;
-                float u = 1f - t;
-                pts.Add(new PointF(
-                    u * u * p0.X + 2f * u * t * p1.X + t * t * p2.X,
-                    u * u * p0.Y + 2f * u * t * p1.Y + t * t * p2.Y));
-            }
-            return pts;
-        }
-
-        private static void BuildPath(Car c, int dir, string turn)
-        {
-            c.Dir = dir;
-            c.Turn = turn;
-            List<PointF> pts = new List<PointF>();
-            pts.Add(SpawnPoint(dir));
-            PointF e = EdgePoint(dir);
-
-            if (turn == "straight")
-            {
-                pts.Add(e);
-                pts.Add(ExitPoint(dir, turn));
-            }
-            else if (turn == "right")
-            {
-                PointF p1, p2;
-                switch (dir)
-                {
-                    case 0: p1 = new PointF(CX - LANE, CY + LANE); p2 = new PointF(CX - LANE, CY + ROAD + 12f); break;
-                    case 1: p1 = new PointF(CX - LANE, CY - LANE); p2 = new PointF(CX - ROAD - 12f, CY - LANE); break;
-                    case 2: p1 = new PointF(CX + LANE, CY - LANE); p2 = new PointF(CX + LANE, CY - ROAD - 12f); break;
-                    default: p1 = new PointF(CX + LANE, CY + LANE); p2 = new PointF(CX + ROAD + 12f, CY + LANE); break;
-                }
-                pts.AddRange(Bezier(e, p1, p2, 12));
-                pts.Add(ExitPoint(dir, turn));
-            }
-            else
-            {
-                PointF q2;
-                switch (dir)
-                {
-                    case 0: q2 = new PointF(CX + LANE, CY - ROAD - 12f); break;
-                    case 1: q2 = new PointF(CX + ROAD + 12f, CY + LANE); break;
-                    case 2: q2 = new PointF(CX - LANE, CY + ROAD + 12f); break;
-                    default: q2 = new PointF(CX - ROAD - 12f, CY - LANE); break;
-                }
-                pts.AddRange(Bezier(e, new PointF(CX, CY), q2, 16));
-                pts.Add(ExitPoint(dir, turn));
-            }
-
-            c.Pts = pts;
-            c.Cum = new float[pts.Count];
-            for (int i = 1; i < pts.Count; i++)
-            {
-                float dx = pts[i].X - pts[i - 1].X;
-                float dy = pts[i].Y - pts[i - 1].Y;
-                c.Cum[i] = c.Cum[i - 1] + (float)Math.Sqrt(dx * dx + dy * dy);
-            }
-            c.Len = c.Cum[pts.Count - 1];
-            c.StopS = c.Cum[1] - 10f;
-        }
-
-        private static PointF PosOnPath(Car c, float s, out float angle)
-        {
-            List<PointF> pts = c.Pts;
-            float[] cum = c.Cum;
-            if (s <= 0f)
-            {
-                angle = (float)Math.Atan2(pts[1].Y - pts[0].Y, pts[1].X - pts[0].X);
-                return pts[0];
-            }
-            if (s >= c.Len)
-            {
-                int n = pts.Count;
-                angle = (float)Math.Atan2(pts[n - 1].Y - pts[n - 2].Y, pts[n - 1].X - pts[n - 2].X);
-                return pts[n - 1];
-            }
-            int idx = 1;
-            while (idx < cum.Length - 1 && cum[idx] < s) idx++;
-            float seg = cum[idx] - cum[idx - 1];
-            if (seg <= 0.0001f) seg = 1f;
-            float t = (s - cum[idx - 1]) / seg;
-            angle = (float)Math.Atan2(pts[idx].Y - pts[idx - 1].Y, pts[idx].X - pts[idx - 1].X);
             return new PointF(
-                pts[idx - 1].X + (pts[idx].X - pts[idx - 1].X) * t,
-                pts[idx - 1].Y + (pts[idx].Y - pts[idx - 1].Y) * t);
+                (u.X - VIEW_W * 0.5f) / camZoom + camX,
+                (u.Y - VIEW_H * 0.5f - 22f) / camZoom + camY);
         }
 
-        private static string LightFor(int dir)
+        private void RebuildUi()
         {
-            return (dir == 0 || dir == 2) ? "EW" : "NS";
-        }
-
-        private string LightState(int dir)
-        {
-            string mine = LightFor(dir);
-            if (axis == mine) return phase == "green" ? "green" : "yellow";
-            return "red";
-        }
-
-        private void SwitchLights()
-        {
-            if (phase == "green")
+            uiButtons.Clear();
+            if (screen == ScreenState.Menu)
             {
-                phase = "yellow";
-                phaseTimer = YELLOW_TIME;
+                uiButtons.Add(new UiBtn
+                {
+                    Rect = new RectangleF(VIEW_W * 0.5f - 140f, 290f, 280f, 50f),
+                    Text = "Play Game Maps",
+                    Fill = Color.FromArgb(39, 174, 96),
+                    Click = delegate { screen = ScreenState.LevelSelect; RebuildUi(); }
+                });
+                uiButtons.Add(new UiBtn
+                {
+                    Rect = new RectangleF(VIEW_W * 0.5f - 140f, 356f, 280f, 50f),
+                    Text = "Create Maps (Map Editor)",
+                    Fill = Color.FromArgb(41, 128, 185),
+                    Click = delegate { StartEditor(); }
+                });
+                uiButtons.Add(new UiBtn
+                {
+                    Rect = new RectangleF(VIEW_W * 0.5f - 140f, 422f, 280f, 46f),
+                    Text = "Quick Play: Central Grid",
+                    Fill = Color.FromArgb(142, 68, 173),
+                    Click = delegate { StartMap(allMaps[3]); }
+                });
+                uiButtons.Add(new UiBtn
+                {
+                    Rect = new RectangleF(VIEW_W * 0.5f - 140f, 484f, 280f, 42f),
+                    Text = "Exit to Desktop",
+                    Fill = Color.FromArgb(72, 84, 96),
+                    Click = delegate { Close(); }
+                });
+            }
+            else if (screen == ScreenState.LevelSelect)
+            {
+                uiButtons.Add(new UiBtn
+                {
+                    Rect = new RectangleF(28f, 22f, 110f, 36f),
+                    Text = "← Back",
+                    Fill = Color.FromArgb(62, 74, 90),
+                    Click = delegate { screen = ScreenState.Menu; RebuildUi(); }
+                });
+
+                string[] modeLabels = { "Mode: Target Score", "Mode: High Score", "Mode: Simulation" };
+                for (int i = 0; i < 3; i++)
+                {
+                    GameMode gm = (GameMode)i;
+                    uiButtons.Add(new UiBtn
+                    {
+                        Rect = new RectangleF(380f + i * 215f, 22f, 205f, 36f),
+                        Text = modeLabels[i],
+                        Fill = selectedMode == gm ? Color.FromArgb(39, 174, 96) : Color.FromArgb(48, 58, 74),
+                        Click = delegate { selectedMode = gm; RebuildUi(); }
+                    });
+                }
+
+                List<MapDef> combined = new List<MapDef>(allMaps);
+                combined.AddRange(customMaps);
+
+                for (int i = 0; i < combined.Count && i < 12; i++)
+                {
+                    MapDef map = combined[i];
+                    int col = i % 4;
+                    int row = i / 4;
+                    float x = 36f + col * 254f;
+                    float y = 104f + row * 182f;
+                    uiButtons.Add(new UiBtn
+                    {
+                        Rect = new RectangleF(x, y + 118f, 234f, 36f),
+                        Text = "Play " + map.Name,
+                        Fill = Color.FromArgb(41, 128, 185),
+                        Click = delegate { StartMap(map); }
+                    });
+                }
+            }
+            else if (screen == ScreenState.Playing)
+            {
+                uiButtons.Add(new UiBtn
+                {
+                    Rect = new RectangleF(14f, 40f, 92f, 28f),
+                    Text = "← Maps",
+                    Fill = Color.FromArgb(58, 68, 84),
+                    Click = delegate { screen = ScreenState.LevelSelect; RebuildUi(); }
+                });
+                uiButtons.Add(new UiBtn
+                {
+                    Rect = new RectangleF(114f, 40f, 110f, 28f),
+                    Text = "All Red (X)",
+                    Fill = Color.FromArgb(192, 57, 43),
+                    Click = delegate { SetAllSignalsRed(); }
+                });
+                uiButtons.Add(new UiBtn
+                {
+                    Rect = new RectangleF(232f, 40f, 126f, 28f),
+                    Text = "Flip Signals (Space)",
+                    Fill = Color.FromArgb(39, 174, 96),
+                    Click = delegate { FlipAllSignals(); }
+                });
+                uiButtons.Add(new UiBtn
+                {
+                    Rect = new RectangleF(366f, 40f, 108f, 28f),
+                    Text = "Night (N)",
+                    Fill = Color.FromArgb(52, 73, 94),
+                    Click = delegate { nightTarget = nightTarget > 0.5f ? 0f : 1f; }
+                });
+                uiButtons.Add(new UiBtn
+                {
+                    Rect = new RectangleF(482f, 40f, 96f, 28f),
+                    Text = "Rain (W)",
+                    Fill = Color.FromArgb(52, 73, 94),
+                    Click = delegate { raining = !raining; }
+                });
+                uiButtons.Add(new UiBtn
+                {
+                    Rect = new RectangleF(586f, 40f, 126f, 28f),
+                    Text = string.Format("Flow: {0:F1}x (+/-)", trafficScale),
+                    Fill = Color.FromArgb(52, 73, 94),
+                    Click = delegate
+                    {
+                        trafficScale += 0.5f;
+                        if (trafficScale > 2.5f) trafficScale = 0.5f;
+                        RebuildUi();
+                    }
+                });
+                uiButtons.Add(new UiBtn
+                {
+                    Rect = new RectangleF(720f, 40f, 96f, 28f),
+                    Text = paused ? "Resume (P)" : "Pause (P)",
+                    Fill = Color.FromArgb(52, 73, 94),
+                    Click = delegate { paused = !paused; RebuildUi(); }
+                });
+                uiButtons.Add(new UiBtn
+                {
+                    Rect = new RectangleF(824f, 40f, 96f, 28f),
+                    Text = "Restart (R)",
+                    Fill = Color.FromArgb(52, 73, 94),
+                    Click = delegate { StartMap(activeMap); }
+                });
+                uiButtons.Add(new UiBtn
+                {
+                    Rect = new RectangleF(928f, 40f, 138f, 28f),
+                    Text = "Recenter (C)",
+                    Fill = Color.FromArgb(52, 73, 94),
+                    Click = delegate { camX = 0f; camY = 0f; camZoom = 0.92f; }
+                });
+            }
+            else if (screen == ScreenState.Editor)
+            {
+                uiButtons.Add(new UiBtn
+                {
+                    Rect = new RectangleF(14f, 14f, 100f, 32f),
+                    Text = "← Menu",
+                    Fill = Color.FromArgb(62, 74, 90),
+                    Click = delegate { LoadCustomMaps(); screen = ScreenState.Menu; RebuildUi(); }
+                });
+                uiButtons.Add(new UiBtn
+                {
+                    Rect = new RectangleF(124f, 14f, 120f, 32f),
+                    Text = "Clear Canvas",
+                    Fill = Color.FromArgb(192, 57, 43),
+                    Click = delegate { StartEditor(); }
+                });
+                uiButtons.Add(new UiBtn
+                {
+                    Rect = new RectangleF(254f, 14f, 150f, 32f),
+                    Text = "Save Custom Map",
+                    Fill = Color.FromArgb(41, 128, 185),
+                    Click = delegate
+                    {
+                        FinalizeEditorSpawnsSinks();
+                        SaveCustomMap(editorMap);
+                        LoadCustomMaps();
+                        editorStatus = "Saved custom map (" + editorMap.Name + ")! Click Test Play to try it.";
+                    }
+                });
+                uiButtons.Add(new UiBtn
+                {
+                    Rect = new RectangleF(414f, 14f, 140f, 32f),
+                    Text = "Test Play Map ▶",
+                    Fill = Color.FromArgb(39, 174, 96),
+                    Click = delegate
+                    {
+                        FinalizeEditorSpawnsSinks();
+                        if (editorMap.Edges.Count > 0)
+                            StartMap(editorMap);
+                    }
+                });
             }
         }
 
-        private void StartGame()
+        private void StartEditor()
         {
-            foreach (Car c in cars) c.Active = false;
+            editorMap = new MapDef
+            {
+                Id = "custom_" + DateTime.UtcNow.ToString("HHmmss"),
+                World = "Custom",
+                Name = "Custom Map " + (customMaps.Count + 1),
+                TargetScore = 200,
+                TimeLimit = 120f
+            };
+            editorSelectedNode = -1;
+            camX = 0f;
+            camY = 0f;
+            camZoom = 1f;
+            screen = ScreenState.Editor;
+            RebuildUi();
+        }
+
+        private void FinalizeEditorSpawnsSinks()
+        {
+            if (editorMap == null) return;
+            HashSet<int> hasIn = new HashSet<int>();
+            HashSet<int> hasOut = new HashSet<int>();
+            foreach (RoadEdge e in editorMap.Edges)
+            {
+                hasOut.Add(e.From);
+                hasIn.Add(e.To);
+                e.RebuildGeometry(editorMap.Nodes);
+            }
+            foreach (RoadNode n in editorMap.Nodes.Values)
+            {
+                n.IsSpawn = !hasIn.Contains(n.Id) && hasOut.Contains(n.Id);
+                n.IsSink = hasIn.Contains(n.Id) && !hasOut.Contains(n.Id);
+            }
+        }
+
+        private void StartMap(MapDef template)
+        {
+            activeMap = CloneMap(template);
+            outgoing.Clear();
+            foreach (int nid in activeMap.Nodes.Keys)
+                outgoing[nid] = new List<RoadEdge>();
+            foreach (RoadEdge e in activeMap.Edges)
+                outgoing[e.From].Add(e);
+
+            vehicles.Clear();
             sparks.Clear();
+            inspectedVehicle = null;
             score = 0;
             crashes = 0;
             elapsed = 0f;
-            level = 1;
-            axis = "EW";
-            phase = "green";
-            phaseTimer = 0f;
             spawnTimer = 0.35f;
-            spawnInterval = 1.6f;
-            autoTimer = 6f;
-            shake = 0f;
-            flash = 0f;
-            gameOver = false;
+            trainTimer = 9f;
             paused = false;
-            running = true;
+            ended = false;
+            won = false;
+            endReason = "";
+            flash = 0f;
+            shake = 0f;
+            camX = 0f;
+            camY = 0f;
+            camZoom = 0.88f;
+            screen = ScreenState.Playing;
+            RebuildUi();
         }
 
-        private void EndGame()
+        private static MapDef CloneMap(MapDef src)
         {
-            gameOver = true;
-            running = false;
-            if (score > best)
+            MapDef m = new MapDef
             {
-                best = score;
-                SaveBestScore(best);
+                Id = src.Id,
+                World = src.World,
+                Name = src.Name,
+                TargetScore = src.TargetScore,
+                TimeLimit = src.TimeLimit
+            };
+            foreach (RoadNode n in src.Nodes.Values)
+                m.AddNode(n.Id, n.X, n.Y, n.IsSpawn, n.IsSink, n.IsRail);
+            foreach (RoadEdge e in src.Edges)
+            {
+                if (e.HasCurve)
+                    m.AddCurvedEdge(e.From, e.To, e.CtrlX, e.CtrlY, e.HasSignal, e.Signal);
+                else
+                    m.AddEdge(e.From, e.To, e.HasSignal, e.Signal);
+            }
+            return m;
+        }
+
+        private void ToggleEdgeSignal(RoadEdge e)
+        {
+            if (!e.HasSignal) return;
+            if (e.Signal == SignalColor.Green)
+            {
+                e.Signal = SignalColor.Yellow;
+                e.NextSignal = SignalColor.Red;
+                e.SignalTimer = 1.1f;
+            }
+            else if (e.Signal == SignalColor.Red)
+            {
+                e.Signal = SignalColor.Green;
+                e.NextSignal = SignalColor.Green;
+                e.SignalTimer = 0f;
             }
         }
 
-        private void TrySpawn()
+        private void SetAllSignalsRed()
         {
-            int dir = rng.Next(4);
-            double r = rng.NextDouble();
-            string turn = r < 0.55 ? "straight" : (r < 0.80 ? "right" : "left");
-            PointF sp = SpawnPoint(dir);
-
-            foreach (Car existing in cars)
+            if (activeMap == null) return;
+            foreach (RoadEdge e in activeMap.Edges)
             {
-                if (existing.Active &&
-                    Math.Abs(existing.Pos.X - sp.X) < 54f &&
-                    Math.Abs(existing.Pos.Y - sp.Y) < 54f)
-                    return;
-            }
-
-            Car car = null;
-            foreach (Car slot in cars)
-            {
-                if (!slot.Active) { car = slot; break; }
-            }
-            if (car == null) return;
-
-            BuildPath(car, dir, turn);
-            car.S = 0f;
-            car.Speed = MAX_SPEED * 0.72f;
-            car.Braking = false;
-            car.Active = true;
-            car.BodyColor = CarPalette[rng.Next(CarPalette.Length)];
-            float ang;
-            car.Pos = PosOnPath(car, 0f, out ang);
-            car.Angle = ang;
-        }
-
-        private void Boom(float x, float y)
-        {
-            for (int i = 0; i < 26; i++)
-            {
-                double a = rng.NextDouble() * Math.PI * 2.0;
-                float sp = 45f + (float)rng.NextDouble() * 175f;
-                sparks.Add(new Spark
+                if (!e.HasSignal) continue;
+                if (e.Signal == SignalColor.Green)
                 {
-                    P = new PointF(x, y),
-                    V = new PointF((float)Math.Cos(a) * sp, (float)Math.Sin(a) * sp),
-                    Life = 0.45f + (float)rng.NextDouble() * 0.55f,
-                    C = rng.NextDouble() < 0.5 ? Color.FromArgb(255, 165, 30) : Color.FromArgb(255, 65, 54)
+                    e.Signal = SignalColor.Yellow;
+                    e.NextSignal = SignalColor.Red;
+                    e.SignalTimer = 1.0f;
+                }
+            }
+        }
+
+        private void FlipAllSignals()
+        {
+            if (activeMap == null) return;
+            foreach (RoadEdge e in activeMap.Edges)
+            {
+                if (e.HasSignal) ToggleEdgeSignal(e);
+            }
+        }
+
+        private List<RoadEdge> BuildRandomRoute(int startNodeId)
+        {
+            List<RoadEdge> route = new List<RoadEdge>();
+            HashSet<int> visited = new HashSet<int>();
+            int cur = startNodeId;
+            visited.Add(cur);
+
+            for (int step = 0; step < 32; step++)
+            {
+                RoadNode node = activeMap.Nodes[cur];
+                if (step > 0 && node.IsSink) return route;
+                List<RoadEdge> opts;
+                if (!outgoing.TryGetValue(cur, out opts) || opts.Count == 0)
+                    return step > 0 ? route : null;
+
+                List<RoadEdge> valid = new List<RoadEdge>();
+                foreach (RoadEdge e in opts)
+                {
+                    if (!visited.Contains(e.To)) valid.Add(e);
+                }
+                if (valid.Count == 0) valid = opts;
+                RoadEdge pick = valid[rng.Next(valid.Count)];
+                route.Add(pick);
+                cur = pick.To;
+                visited.Add(cur);
+                if (activeMap.Nodes[cur].IsSink) return route;
+            }
+            return route.Count > 0 ? route : null;
+        }
+
+        private void TrySpawnRoadVehicle()
+        {
+            if (activeMap == null || vehicles.Count >= 60) return;
+            List<RoadNode> spawns = new List<RoadNode>();
+            foreach (RoadNode n in activeMap.Nodes.Values)
+            {
+                if (n.IsSpawn && !n.IsRail) spawns.Add(n);
+            }
+            if (spawns.Count == 0) return;
+
+            RoadNode sp = spawns[rng.Next(spawns.Count)];
+            foreach (Vehicle v in vehicles)
+            {
+                float dx = v.Pos.X - sp.X;
+                float dy = v.Pos.Y - sp.Y;
+                if (dx * dx + dy * dy < 56f * 56f) return;
+            }
+
+            List<RoadEdge> route = BuildRandomRoute(sp.Id);
+            if (route == null || route.Count == 0) return;
+
+            double roll = rng.NextDouble();
+            VehicleKind kind = VehicleKind.Car;
+            float len = 24f, wid = 12f, maxSpd = 142f, patience = 24f;
+            Color col = CarPalette[rng.Next(CarPalette.Length)];
+
+            if (roll < 0.14)
+            {
+                kind = VehicleKind.Taxi;
+                col = Color.FromArgb(245, 200, 24);
+                maxSpd = 148f;
+            }
+            else if (roll < 0.25)
+            {
+                kind = VehicleKind.Bus;
+                len = 38f; wid = 14f; maxSpd = 114f; patience = 28f;
+                col = Color.FromArgb(41, 128, 185);
+            }
+            else if (roll < 0.36)
+            {
+                kind = VehicleKind.Truck;
+                len = 40f; wid = 14f; maxSpd = 108f; patience = 28f;
+                col = Color.FromArgb(149, 165, 166);
+            }
+            else if (roll < 0.42)
+            {
+                kind = VehicleKind.Emergency;
+                len = 27f; wid = 13f; maxSpd = 172f; patience = 18f;
+                col = Color.FromArgb(245, 248, 252);
+            }
+
+            float ang;
+            PointF startPos = route[0].Eval(0f, out ang);
+            vehicles.Add(new Vehicle
+            {
+                Id = nextVehicleId++,
+                Kind = kind,
+                Route = route,
+                RouteIndex = 0,
+                S = 0f,
+                Speed = maxSpd * 0.7f,
+                MaxSpeed = maxSpd,
+                Length = len,
+                Width = wid,
+                BodyColor = col,
+                Pos = startPos,
+                Angle = ang,
+                MaxPatience = patience
+            });
+        }
+
+        private void TrySpawnTrain()
+        {
+            if (activeMap == null) return;
+            foreach (RoadNode n in activeMap.Nodes.Values)
+            {
+                if (!n.IsSpawn || !n.IsRail) continue;
+                List<RoadEdge> route = BuildRandomRoute(n.Id);
+                if (route == null || route.Count == 0) continue;
+                float ang;
+                PointF pos = route[0].Eval(0f, out ang);
+                vehicles.Add(new Vehicle
+                {
+                    Id = nextVehicleId++,
+                    Kind = VehicleKind.Train,
+                    Route = route,
+                    RouteIndex = 0,
+                    S = 0f,
+                    Speed = 195f,
+                    MaxSpeed = 195f,
+                    Length = 110f,
+                    Width = 16f,
+                    BodyColor = Color.FromArgb(211, 84, 0),
+                    Pos = pos,
+                    Angle = ang,
+                    MaxPatience = 999f
                 });
+                break;
             }
         }
 
@@ -607,145 +1212,514 @@ namespace IntersectionControllerPC
             if (dt <= 0f) dt = 0.001f;
             if (dt > 0.05f) dt = 0.05f;
 
-            // Smooth day/night transition
             if (Math.Abs(night - nightTarget) > 0.001f)
                 night += (nightTarget - night) * Math.Min(1f, dt * 2.5f);
             else
                 night = nightTarget;
 
-            if (running && !paused)
+            if (raining)
             {
-                UpdateSimulation(dt);
+                foreach (RainDrop r in rainDrops)
+                {
+                    r.Y += r.Speed * dt;
+                    r.X -= r.Speed * 0.18f * dt;
+                    if (r.Y > VIEW_H) { r.Y = -10f; r.X = (float)rng.NextDouble() * (VIEW_W + 120f); }
+                }
             }
+
+            if (screen == ScreenState.Playing && !paused && !ended)
+                StepGame(dt);
 
             Invalidate();
         }
 
-        private void UpdateSimulation(float dt)
+        private void StepGame(float dt)
         {
-            if (phase == "yellow")
-            {
-                phaseTimer -= dt;
-                if (phaseTimer <= 0f)
-                {
-                    phase = "green";
-                    axis = (axis == "EW") ? "NS" : "EW";
-                }
-            }
-
-            if (autoMode)
-            {
-                autoTimer -= dt;
-                if (autoTimer <= 0f)
-                {
-                    SwitchLights();
-                    autoTimer = 6f * (0.8f + (float)rng.NextDouble() * 0.45f);
-                }
-            }
-
             elapsed += dt;
-            level = 1 + (int)(elapsed / 30f);
-            spawnInterval = Math.Max(0.45f, 1.6f - elapsed / 120f);
+
+            // Check Target mode timer
+            if (selectedMode == GameMode.Target && elapsed >= activeMap.TimeLimit)
+            {
+                ended = true;
+                won = score >= activeMap.TargetScore;
+                endReason = won
+                    ? "Target reached in time!"
+                    : string.Format("Time expired ({0}/{1} points).", score, activeMap.TargetScore);
+                SaveHighScore(activeMap.Id, selectedMode, score);
+                return;
+            }
+
+            // Step traffic signal yellow transitions
+            foreach (RoadEdge edge in activeMap.Edges)
+            {
+                if (edge.Signal == SignalColor.Yellow)
+                {
+                    edge.SignalTimer -= dt;
+                    if (edge.SignalTimer <= 0f)
+                        edge.Signal = edge.NextSignal;
+                }
+            }
+
+            // Escalating traffic spawn
+            float ramp = selectedMode == GameMode.HighScore ? (1f + elapsed / 95f) : 1.1f;
+            float interval = Math.Max(0.32f, 1.35f / (trafficScale * ramp));
             spawnTimer -= dt;
             if (spawnTimer <= 0f)
             {
-                TrySpawn();
-                spawnTimer = spawnInterval * (0.65f + (float)rng.NextDouble() * 0.7f);
+                TrySpawnRoadVehicle();
+                spawnTimer = interval * (0.65f + (float)rng.NextDouble() * 0.7f);
             }
 
-            if (nightAuto)
+            trainTimer -= dt;
+            if (trainTimer <= 0f)
             {
-                nightTimer += dt;
-                if (nightTimer > 42f)
-                {
-                    nightTimer = 0f;
-                    nightTarget = nightTarget > 0.5f ? 0f : 1f;
-                }
+                TrySpawnTrain();
+                trainTimer = 16f + (float)rng.NextDouble() * 10f;
             }
 
-            foreach (Car c in cars)
+            // Step vehicles
+            for (int i = vehicles.Count - 1; i >= 0; i--)
             {
-                if (!c.Active) continue;
-                float target = MAX_SPEED;
-                string st = LightState(c.Dir);
-                if (c.S < c.StopS + 2f && st != "green")
-                    target = Math.Max(0f, Math.Min(target, (c.StopS - c.S) * 6f));
+                Vehicle v = vehicles[i];
+                v.StrobeTimer += dt * 9f;
 
-                float cosA = (float)Math.Cos(c.Angle);
-                float sinA = (float)Math.Sin(c.Angle);
-                foreach (Car o in cars)
+                if (v.Crashed)
                 {
-                    if (o == c || !o.Active) continue;
-                    float rx = o.Pos.X - c.Pos.X;
-                    float ry = o.Pos.Y - c.Pos.Y;
-                    float dx = rx * cosA + ry * sinA;
-                    float dy = -rx * sinA + ry * cosA;
-                    if (dx > 0f && dx < CAR_L + 14f && Math.Abs(dy) < CAR_W)
-                        target = Math.Min(target, Math.Max(0f, (dx - CAR_L - 4f) * 6f));
-                }
-
-                c.Braking = target < c.Speed - 8f || target < 5f;
-                if (target > c.Speed)
-                    c.Speed = Math.Min(target, c.Speed + ACCEL * dt);
-                else
-                    c.Speed = Math.Max(target, c.Speed - DECEL * dt);
-
-                c.S += c.Speed * dt;
-                float ang;
-                c.Pos = PosOnPath(c, c.S, out ang);
-                c.Angle = ang;
-
-                if (c.S >= c.Len - 1f)
-                {
-                    c.Active = false;
-                    score += 10;
-                    if (score > best) best = score;
-                }
-            }
-
-            for (int a = 0; a < cars.Count; a++)
-            {
-                Car ca = cars[a];
-                if (!ca.Active) continue;
-                float caCos = (float)Math.Cos(ca.Angle);
-                float caSin = (float)Math.Sin(ca.Angle);
-                for (int b = a + 1; b < cars.Count; b++)
-                {
-                    Car cb = cars[b];
-                    if (!cb.Active) continue;
-                    float rx = cb.Pos.X - ca.Pos.X;
-                    float ry = cb.Pos.Y - ca.Pos.Y;
-                    float dx = rx * caCos + ry * caSin;
-                    float dy = -rx * caSin + ry * caCos;
-                    if (Math.Abs(dx) < CAR_L - 6f && Math.Abs(dy) < CAR_W - 3f)
+                    v.CrashTimer -= dt;
+                    if (v.CrashTimer <= 0f)
                     {
-                        ca.Active = false;
-                        cb.Active = false;
-                        crashes++;
-                        flash = 0.35f;
-                        shake = 13f;
-                        Boom((ca.Pos.X + cb.Pos.X) * 0.5f, (ca.Pos.Y + cb.Pos.Y) * 0.5f);
-                        if (crashes >= MAX_CRASHES)
+                        if (inspectedVehicle == v) inspectedVehicle = null;
+                        vehicles.RemoveAt(i);
+                    }
+                    continue;
+                }
+
+                RoadEdge curEdge = v.Route[v.RouteIndex];
+                float target = v.ManualStop ? 0f : v.MaxSpeed;
+
+                if (v.Kind != VehicleKind.Train)
+                {
+                    // Obey signal near end of current edge
+                    if (curEdge.HasSignal && curEdge.Signal != SignalColor.Green)
+                    {
+                        float stopS = Math.Max(0f, curEdge.Length - v.Length * 0.5f - 10f);
+                        if (v.S <= stopS + 3f)
+                            target = Math.Min(target, Math.Max(0f, (stopS - v.S) * 6f));
+                    }
+                    // Look ahead to next edge's signal if close
+                    else if (v.RouteIndex + 1 < v.Route.Count)
+                    {
+                        RoadEdge nxt = v.Route[v.RouteIndex + 1];
+                        if (nxt.HasSignal && nxt.Signal != SignalColor.Green)
                         {
-                            EndGame();
-                            break;
+                            float rem = (curEdge.Length - v.S) + Math.Max(0f, nxt.Length - v.Length * 0.5f - 10f);
+                            if (rem < 55f)
+                                target = Math.Min(target, Math.Max(0f, rem * 5.5f));
+                        }
+                    }
+
+                    // Car-following (and yielding to trains in Simulation mode)
+                    float cosA = (float)Math.Cos(v.Angle);
+                    float sinA = (float)Math.Sin(v.Angle);
+                    foreach (Vehicle o in vehicles)
+                    {
+                        if (o == v) continue;
+                        float rx = o.Pos.X - v.Pos.X;
+                        float ry = o.Pos.Y - v.Pos.Y;
+                        float dx = rx * cosA + ry * sinA;
+                        float dy = -rx * sinA + ry * cosA;
+                        float gap = (v.Length + o.Length) * 0.5f + 10f;
+                        if (dx > 0f && dx < gap + 28f && Math.Abs(dy) < (v.Width + o.Width) * 0.55f)
+                        {
+                            // Same-direction following, or full rule-following in Simulation mode
+                            float headingDot = (float)(Math.Cos(v.Angle) * Math.Cos(o.Angle) + Math.Sin(v.Angle) * Math.Sin(o.Angle));
+                            if (headingDot > 0.35f || selectedMode == GameMode.Simulation)
+                                target = Math.Min(target, Math.Max(0f, (dx - gap) * 6f));
                         }
                     }
                 }
-                if (!running) break;
+
+                v.Braking = target < v.Speed - 8f || target < 4f;
+                if (target > v.Speed)
+                    v.Speed = Math.Min(target, v.Speed + 330f * dt);
+                else
+                    v.Speed = Math.Max(target, v.Speed - 560f * dt);
+
+                // Driver patience when stuck waiting
+                if (v.Speed < 8f && v.Kind != VehicleKind.Train)
+                {
+                    v.WaitTime += dt;
+                    if (selectedMode != GameMode.Simulation && v.WaitTime >= v.MaxPatience)
+                    {
+                        ended = true;
+                        won = false;
+                        endReason = "A waiting driver lost all patience at a red light!";
+                        SaveHighScore(activeMap.Id, selectedMode, score);
+                        return;
+                    }
+                }
+                else
+                {
+                    v.WaitTime = Math.Max(0f, v.WaitTime - dt * 2.2f);
+                }
+
+                // Advance along route edges
+                float move = v.Speed * dt;
+                while (move > 0f && v.RouteIndex < v.Route.Count)
+                {
+                    RoadEdge ce = v.Route[v.RouteIndex];
+                    float left = ce.Length - v.S;
+                    if (move < left)
+                    {
+                        v.S += move;
+                        move = 0f;
+                    }
+                    else
+                    {
+                        move -= left;
+                        v.RouteIndex++;
+                        v.S = 0f;
+                    }
+                }
+
+                if (v.RouteIndex >= v.Route.Count)
+                {
+                    int pts = v.Kind == VehicleKind.Emergency ? 25 : (v.Kind == VehicleKind.Bus || v.Kind == VehicleKind.Truck ? 15 : (v.Kind == VehicleKind.Train ? 30 : 10));
+                    score += pts;
+                    SaveHighScore(activeMap.Id, selectedMode, score);
+                    if (inspectedVehicle == v) inspectedVehicle = null;
+                    vehicles.RemoveAt(i);
+
+                    if (selectedMode == GameMode.Target && score >= activeMap.TargetScore)
+                    {
+                        ended = true;
+                        won = true;
+                        endReason = "Level Passed! Target score achieved!";
+                        return;
+                    }
+                }
+                else
+                {
+                    float ang;
+                    v.Pos = v.Route[v.RouteIndex].Eval(v.S, out ang);
+                    v.Angle = ang;
+                }
+            }
+
+            // Collisions (disabled in Simulation mode per tutorial rules)
+            if (selectedMode != GameMode.Simulation)
+            {
+                for (int a = 0; a < vehicles.Count; a++)
+                {
+                    Vehicle va = vehicles[a];
+                    if (va.Crashed) continue;
+                    float ca = (float)Math.Cos(va.Angle);
+                    float sa = (float)Math.Sin(va.Angle);
+                    for (int b = a + 1; b < vehicles.Count; b++)
+                    {
+                        Vehicle vb = vehicles[b];
+                        if (vb.Crashed) continue;
+                        if (va.Kind == VehicleKind.Train && vb.Kind == VehicleKind.Train) continue;
+
+                        float rx = vb.Pos.X - va.Pos.X;
+                        float ry = vb.Pos.Y - va.Pos.Y;
+                        float dx = rx * ca + ry * sa;
+                        float dy = -rx * sa + ry * ca;
+                        float limX = (va.Length + vb.Length) * 0.42f;
+                        float limY = (va.Width + vb.Width) * 0.42f;
+                        if (Math.Abs(dx) < limX && Math.Abs(dy) < limY)
+                        {
+                            // Ignore minor overlap when travelling on identical edge
+                            if (va.Route[va.RouteIndex] == vb.Route[vb.RouteIndex]) continue;
+
+                            va.Crashed = true; va.CrashTimer = 2.4f;
+                            vb.Crashed = true; vb.CrashTimer = 2.4f;
+                            crashes++;
+                            flash = 0.38f;
+                            shake = 14f;
+                            SpawnSparks((va.Pos.X + vb.Pos.X) * 0.5f, (va.Pos.Y + vb.Pos.Y) * 0.5f);
+
+                            if (selectedMode == GameMode.HighScore || crashes >= 3)
+                            {
+                                ended = true;
+                                won = false;
+                                endReason = selectedMode == GameMode.HighScore
+                                    ? "Collision in the intersection!"
+                                    : "3 collisions occurred before reaching the target!";
+                                SaveHighScore(activeMap.Id, selectedMode, score);
+                                return;
+                            }
+                        }
+                    }
+                }
             }
 
             for (int i = sparks.Count - 1; i >= 0; i--)
             {
-                Spark s = sparks[i];
-                s.P = new PointF(s.P.X + s.V.X * dt, s.P.Y + s.V.Y * dt);
-                s.V = new PointF(s.V.X * 0.92f, s.V.Y * 0.92f);
-                s.Life -= dt;
-                if (s.Life <= 0f) sparks.RemoveAt(i);
+                Spark sp = sparks[i];
+                sp.P = new PointF(sp.P.X + sp.V.X * dt, sp.P.Y + sp.V.Y * dt);
+                sp.V = new PointF(sp.V.X * 0.91f, sp.V.Y * 0.91f);
+                sp.Life -= dt;
+                if (sp.Life <= 0f) sparks.RemoveAt(i);
             }
-
             if (shake > 0f) shake = Math.Max(0f, shake - dt * 30f);
             if (flash > 0f) flash = Math.Max(0f, flash - dt);
+        }
+
+        private void SpawnSparks(float x, float y)
+        {
+            for (int i = 0; i < 28; i++)
+            {
+                double a = rng.NextDouble() * Math.PI * 2.0;
+                float sp = 45f + (float)rng.NextDouble() * 190f;
+                sparks.Add(new Spark
+                {
+                    P = new PointF(x, y),
+                    V = new PointF((float)Math.Cos(a) * sp, (float)Math.Sin(a) * sp),
+                    Life = 0.5f + (float)rng.NextDouble() * 0.55f,
+                    C = rng.NextDouble() < 0.5 ? Color.FromArgb(255, 170, 30) : Color.FromArgb(255, 65, 50)
+                });
+            }
+        }
+
+        private void OnMouseDownHandler(object sender, MouseEventArgs e)
+        {
+            PointF u = ScreenToUi(e.Location);
+            mouseUi = u;
+            mouseWorld = UiToWorld(u);
+
+            if (e.Button == MouseButtons.Right || e.Button == MouseButtons.Middle)
+            {
+                if (screen == ScreenState.Editor && e.Button == MouseButtons.Right)
+                {
+                    HandleEditorRightClick(mouseWorld);
+                    return;
+                }
+                rightDragging = true;
+                lastMousePx = e.Location;
+                return;
+            }
+
+            if (e.Button != MouseButtons.Left) return;
+
+            // End-of-game modal button
+            if (screen == ScreenState.Playing && ended)
+            {
+                RectangleF againBtn = new RectangleF(VIEW_W * 0.5f - 165f, VIEW_H * 0.5f + 64f, 155f, 40f);
+                RectangleF mapsBtn = new RectangleF(VIEW_W * 0.5f + 10f, VIEW_H * 0.5f + 64f, 155f, 40f);
+                if (againBtn.Contains(u)) { StartMap(activeMap); return; }
+                if (mapsBtn.Contains(u)) { screen = ScreenState.LevelSelect; RebuildUi(); return; }
+            }
+
+            foreach (UiBtn b in uiButtons)
+            {
+                if (b.Rect.Contains(u))
+                {
+                    b.Click();
+                    return;
+                }
+            }
+
+            if (screen == ScreenState.Playing && !ended && u.Y > 74f)
+            {
+                // 1. Check signal hit (and begin swipe gesture across signals!)
+                swipedSignals.Clear();
+                leftSwiping = true;
+                if (TrySwipeSignalAt(mouseWorld)) return;
+
+                // 2. Check vehicle click (inspect planned route & toggle hold/stop)
+                foreach (Vehicle v in vehicles)
+                {
+                    float dx = mouseWorld.X - v.Pos.X;
+                    float dy = mouseWorld.Y - v.Pos.Y;
+                    if (dx * dx + dy * dy <= 22f * 22f)
+                    {
+                        if (inspectedVehicle == v)
+                            v.ManualStop = !v.ManualStop;
+                        else
+                            inspectedVehicle = v;
+                        return;
+                    }
+                }
+                inspectedVehicle = null;
+            }
+            else if (screen == ScreenState.Editor && u.Y > 56f)
+            {
+                HandleEditorLeftClick(mouseWorld);
+            }
+        }
+
+        private bool TrySwipeSignalAt(PointF w)
+        {
+            if (activeMap == null) return false;
+            bool hit = false;
+            foreach (RoadEdge edge in activeMap.Edges)
+            {
+                if (!edge.HasSignal || swipedSignals.Contains(edge.Id)) continue;
+                float dx = w.X - edge.SignalPos.X;
+                float dy = w.Y - edge.SignalPos.Y;
+                if (dx * dx + dy * dy <= 20f * 20f)
+                {
+                    swipedSignals.Add(edge.Id);
+                    ToggleEdgeSignal(edge);
+                    hit = true;
+                }
+            }
+            return hit;
+        }
+
+        private void HandleEditorLeftClick(PointF w)
+        {
+            // Snap to 20px grid
+            float gx = (float)Math.Round(w.X / 20f) * 20f;
+            float gy = (float)Math.Round(w.Y / 20f) * 20f;
+
+            int hitNode = -1;
+            foreach (RoadNode n in editorMap.Nodes.Values)
+            {
+                float dx = w.X - n.X;
+                float dy = w.Y - n.Y;
+                if (dx * dx + dy * dy <= 22f * 22f) { hitNode = n.Id; break; }
+            }
+
+            if (hitNode == -1)
+            {
+                int newId = editorMap.Nodes.Count + 1;
+                while (editorMap.Nodes.ContainsKey(newId)) newId++;
+                editorMap.AddNode(newId, gx, gy, false, false, false);
+                FinalizeEditorSpawnsSinks();
+                editorSelectedNode = newId;
+            }
+            else
+            {
+                if (editorSelectedNode == -1 || editorSelectedNode == hitNode)
+                {
+                    editorSelectedNode = hitNode;
+                }
+                else
+                {
+                    editorMap.AddEdge(editorSelectedNode, hitNode, true, SignalColor.Green);
+                    FinalizeEditorSpawnsSinks();
+                    editorSelectedNode = hitNode;
+                }
+            }
+        }
+
+        private void HandleEditorRightClick(PointF w)
+        {
+            foreach (RoadEdge e in editorMap.Edges)
+            {
+                float ang;
+                PointF mid = e.Eval(e.Length * 0.5f, out ang);
+                float dx = w.X - mid.X;
+                float dy = w.Y - mid.Y;
+                float sdx = w.X - e.SignalPos.X;
+                float sdy = w.Y - e.SignalPos.Y;
+                if (dx * dx + dy * dy <= 26f * 26f || sdx * sdx + sdy * sdy <= 24f * 24f)
+                {
+                    if (!e.HasSignal) { e.HasSignal = true; e.Signal = SignalColor.Green; }
+                    else if (e.Signal == SignalColor.Green) e.Signal = SignalColor.Red;
+                    else e.HasSignal = false;
+                    return;
+                }
+            }
+        }
+
+        private void OnMouseMoveHandler(object sender, MouseEventArgs e)
+        {
+            mouseUi = ScreenToUi(e.Location);
+            mouseWorld = UiToWorld(mouseUi);
+
+            if (rightDragging)
+            {
+                float s, ox, oy;
+                ComputeUiViewport(out s, out ox, out oy);
+                float dx = (e.Location.X - lastMousePx.X) / (s * camZoom);
+                float dy = (e.Location.Y - lastMousePx.Y) / (s * camZoom);
+                camX -= dx;
+                camY -= dy;
+                lastMousePx = e.Location;
+            }
+            else if (leftSwiping && screen == ScreenState.Playing && !ended)
+            {
+                TrySwipeSignalAt(mouseWorld);
+            }
+        }
+
+        private void OnMouseUpHandler(object sender, MouseEventArgs e)
+        {
+            rightDragging = false;
+            leftSwiping = false;
+            swipedSignals.Clear();
+        }
+
+        private void OnMouseWheelHandler(object sender, MouseEventArgs e)
+        {
+            if (screen != ScreenState.Playing && screen != ScreenState.Editor) return;
+            float factor = e.Delta > 0 ? 1.12f : (1f / 1.12f);
+            camZoom = Math.Max(0.45f, Math.Min(2.2f, camZoom * factor));
+        }
+
+        private void OnKeyDownHandler(object sender, KeyEventArgs e)
+        {
+            if (e.KeyCode == Keys.F11)
+            {
+                if (FormBorderStyle == FormBorderStyle.None)
+                {
+                    FormBorderStyle = FormBorderStyle.Sizable;
+                    WindowState = FormWindowState.Normal;
+                }
+                else
+                {
+                    FormBorderStyle = FormBorderStyle.None;
+                    WindowState = FormWindowState.Maximized;
+                }
+                return;
+            }
+            if (e.KeyCode == Keys.Escape)
+            {
+                if (FormBorderStyle == FormBorderStyle.None)
+                {
+                    FormBorderStyle = FormBorderStyle.Sizable;
+                    WindowState = FormWindowState.Normal;
+                }
+                else if (screen == ScreenState.Playing)
+                {
+                    screen = ScreenState.LevelSelect;
+                    RebuildUi();
+                }
+                else if (screen != ScreenState.Menu)
+                {
+                    screen = ScreenState.Menu;
+                    RebuildUi();
+                }
+                return;
+            }
+
+            if (screen == ScreenState.Playing)
+            {
+                if (e.KeyCode == Keys.Space) FlipAllSignals();
+                else if (e.KeyCode == Keys.X) SetAllSignalsRed();
+                else if (e.KeyCode == Keys.N) nightTarget = nightTarget > 0.5f ? 0f : 1f;
+                else if (e.KeyCode == Keys.W) raining = !raining;
+                else if (e.KeyCode == Keys.P) { paused = !paused; RebuildUi(); }
+                else if (e.KeyCode == Keys.R) StartMap(activeMap);
+                else if (e.KeyCode == Keys.C) { camX = 0f; camY = 0f; camZoom = 0.88f; }
+                else if (e.KeyCode == Keys.Oemplus || e.KeyCode == Keys.Add)
+                {
+                    trafficScale = Math.Min(2.5f, trafficScale + 0.25f);
+                    RebuildUi();
+                }
+                else if (e.KeyCode == Keys.OemMinus || e.KeyCode == Keys.Subtract)
+                {
+                    trafficScale = Math.Max(0.5f, trafficScale - 0.25f);
+                    RebuildUi();
+                }
+                else if (e.KeyCode == Keys.Left) camX -= 36f / camZoom;
+                else if (e.KeyCode == Keys.Right) camX += 36f / camZoom;
+                else if (e.KeyCode == Keys.Up) camY -= 36f / camZoom;
+                else if (e.KeyCode == Keys.Down) camY += 36f / camZoom;
+            }
         }
 
         private static Color LerpColor(Color a, Color b, float t)
@@ -760,6 +1734,7 @@ namespace IntersectionControllerPC
 
         private static string FmtTime(float sec)
         {
+            if (sec < 0f) sec = 0f;
             int m = (int)(sec / 60f);
             int s = (int)(sec % 60f);
             return m + ":" + (s < 10 ? "0" : "") + s;
@@ -769,11 +1744,338 @@ namespace IntersectionControllerPC
         {
             Graphics g = e.Graphics;
             g.SmoothingMode = SmoothingMode.AntiAlias;
-            g.Clear(LerpColor(Color.FromArgb(30, 52, 28), Color.FromArgb(10, 16, 14), night));
+            g.Clear(Color.FromArgb(14, 19, 26));
 
             float scale, ox, oy;
-            ComputeViewport(out scale, out ox, out oy);
+            ComputeUiViewport(out scale, out ox, out oy);
+            GraphicsState root = g.Save();
+            g.TranslateTransform(ox, oy);
+            g.ScaleTransform(scale, scale);
+            g.SetClip(new RectangleF(0f, 0f, VIEW_W, VIEW_H));
 
+            if (screen == ScreenState.Menu)
+                DrawMenu(g);
+            else if (screen == ScreenState.LevelSelect)
+                DrawLevelSelect(g);
+            else if (screen == ScreenState.Playing)
+                DrawPlaying(g);
+            else if (screen == ScreenState.Editor)
+                DrawEditor(g);
+
+            DrawButtons(g);
+            g.Restore(root);
+        }
+
+        private void DrawButtons(Graphics g)
+        {
+            StringFormat sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
+            foreach (UiBtn b in uiButtons)
+            {
+                bool hov = b.Rect.Contains(mouseUi);
+                Color c = hov ? LerpColor(b.Fill, Color.White, 0.18f) : b.Fill;
+                using (SolidBrush br = new SolidBrush(c))
+                    g.FillRectangle(br, b.Rect);
+                using (Pen p = new Pen(Color.FromArgb(140, 255, 255, 255), hov ? 1.8f : 1f))
+                    g.DrawRectangle(p, b.Rect.X, b.Rect.Y, b.Rect.Width, b.Rect.Height);
+                g.DrawString(b.Text, fBtn, Brushes.White, b.Rect, sf);
+            }
+        }
+
+        private void DrawMenu(Graphics g)
+        {
+            using (LinearGradientBrush bg = new LinearGradientBrush(
+                new RectangleF(0f, 0f, VIEW_W, VIEW_H),
+                Color.FromArgb(24, 38, 52), Color.FromArgb(14, 20, 28), 90f))
+            {
+                g.FillRectangle(bg, 0f, 0f, VIEW_W, VIEW_H);
+            }
+
+            // Decorative stylized intersection backdrop
+            using (Pen roadPen = new Pen(Color.FromArgb(40, 255, 255, 255), 54f))
+            {
+                g.DrawLine(roadPen, 0f, 210f, VIEW_W, 210f);
+                g.DrawLine(roadPen, 220f, 0f, 220f, VIEW_H);
+                g.DrawLine(roadPen, VIEW_W - 220f, 0f, VIEW_W - 220f, VIEW_H);
+            }
+
+            StringFormat sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
+            g.DrawString("INTERSECTION CONTROLLER", fHero, Brushes.White, new RectangleF(0f, 110f, VIEW_W, 54f), sf);
+            using (SolidBrush subBr = new SolidBrush(Color.FromArgb(180, 215, 240)))
+            {
+                g.DrawString(
+                    "Windows 7 / 10 / 11 PC Edition  ·  100% Ad-Free  ·  Multi-Intersection Maps, Rail Crossings & Map Editor",
+                    fSub, subBr, new RectangleF(0f, 168f, VIEW_W, 32f), sf);
+                g.DrawString(
+                    "Click or drag across traffic lights to switch green/red  ·  Right-drag to pan  ·  Scroll wheel to zoom  ·  F11 Fullscreen",
+                    fSmall, subBr, new RectangleF(0f, 610f, VIEW_W, 28f), sf);
+            }
+        }
+
+        private void DrawLevelSelect(Graphics g)
+        {
+            using (SolidBrush bg = new SolidBrush(Color.FromArgb(20, 27, 36)))
+                g.FillRectangle(bg, 0f, 0f, VIEW_W, VIEW_H);
+
+            g.DrawString("Select Map & Game Mode", fCardTitle, Brushes.White, 156f, 29f);
+
+            List<MapDef> combined = new List<MapDef>(allMaps);
+            combined.AddRange(customMaps);
+
+            for (int i = 0; i < combined.Count && i < 12; i++)
+            {
+                MapDef m = combined[i];
+                int col = i % 4;
+                int row = i / 4;
+                float x = 36f + col * 254f;
+                float y = 104f + row * 182f;
+                RectangleF card = new RectangleF(x, y, 234f, 160f);
+
+                using (SolidBrush cb = new SolidBrush(Color.FromArgb(30, 40, 54)))
+                    g.FillRectangle(cb, card);
+                using (Pen cp = new Pen(Color.FromArgb(75, 100, 130), 1f))
+                    g.DrawRectangle(cp, card.X, card.Y, card.Width, card.Height);
+
+                using (SolidBrush worldTag = new SolidBrush(Color.FromArgb(145, 195, 245)))
+                    g.DrawString(m.World.ToUpperInvariant(), fSmall, worldTag, x + 12f, y + 10f);
+
+                g.DrawString(m.Name, fCardTitle, Brushes.White, x + 12f, y + 30f);
+
+                int hs = GetHighScore(m.Id, selectedMode);
+                string meta = selectedMode == GameMode.Target
+                    ? string.Format("Target: {0} pts in {1}   Best: {2}", m.TargetScore, FmtTime(m.TimeLimit), hs)
+                    : string.Format("Signals: {0}   Local Best: {1}", CountSignals(m), hs);
+                g.DrawString(meta, fSmall, Brushes.Silver, x + 12f, y + 64f);
+                g.DrawString("Nodes: " + m.Nodes.Count + "  ·  Lanes: " + m.Edges.Count, fSmall, Brushes.Gray, x + 12f, y + 86f);
+            }
+        }
+
+        private static int CountSignals(MapDef m)
+        {
+            int c = 0;
+            foreach (RoadEdge e in m.Edges) if (e.HasSignal) c++;
+            return c;
+        }
+
+        private void DrawWorldMap(Graphics g, MapDef map, bool showEditorNodes)
+        {
+            Color grass = LerpColor(Color.FromArgb(43, 76, 40), Color.FromArgb(14, 24, 20), night);
+            Color shoulder = LerpColor(Color.FromArgb(95, 100, 108), Color.FromArgb(44, 47, 56), night);
+            Color asphalt = LerpColor(Color.FromArgb(58, 60, 66), Color.FromArgb(32, 34, 42), night);
+            Color laneMark = LerpColor(Color.FromArgb(210, 210, 190), Color.FromArgb(120, 120, 112), night);
+
+            using (SolidBrush gb = new SolidBrush(grass))
+                g.FillRectangle(gb, -4000f, -4000f, 8000f, 8000f);
+
+            // Road shoulders
+            using (Pen shPen = new Pen(shoulder, 30f) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round })
+            {
+                foreach (RoadEdge e in map.Edges)
+                {
+                    if (!e.IsRail && e.Samples.Count >= 2)
+                        g.DrawLines(shPen, e.Samples.ToArray());
+                }
+            }
+
+            // Road asphalt
+            using (Pen rdPen = new Pen(asphalt, 24f) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round })
+            {
+                foreach (RoadEdge e in map.Edges)
+                {
+                    if (!e.IsRail && e.Samples.Count >= 2)
+                        g.DrawLines(rdPen, e.Samples.ToArray());
+                }
+            }
+
+            // Subtle lane direction dashes & stop bars
+            using (Pen dashPen = new Pen(Color.FromArgb(90, laneMark), 1.5f) { DashPattern = new float[] { 6f, 8f } })
+            using (Pen stopPen = new Pen(Color.FromArgb(225, 245, 245, 240), 3.5f))
+            {
+                foreach (RoadEdge e in map.Edges)
+                {
+                    if (e.IsRail || e.Samples.Count < 2) continue;
+                    g.DrawLines(dashPen, e.Samples.ToArray());
+
+                    if (e.HasSignal)
+                    {
+                        float ang;
+                        PointF sp = e.Eval(Math.Max(0f, e.Length - 18f), out ang);
+                        float nx = -(float)Math.Sin(ang) * 9f;
+                        float ny = (float)Math.Cos(ang) * 9f;
+                        g.DrawLine(stopPen, sp.X - nx, sp.Y - ny, sp.X + nx, sp.Y + ny);
+                    }
+                }
+            }
+
+            // Rail tracks
+            using (Pen tiePen = new Pen(Color.FromArgb(92, 68, 48), 16f) { DashPattern = new float[] { 0.35f, 0.55f } })
+            using (Pen railPen = new Pen(Color.FromArgb(180, 188, 196), 2.5f))
+            {
+                foreach (RoadEdge e in map.Edges)
+                {
+                    if (!e.IsRail || e.Samples.Count < 2) continue;
+                    g.DrawLines(tiePen, e.Samples.ToArray());
+                    PointF a = e.Samples[0];
+                    PointF b = e.Samples[e.Samples.Count - 1];
+                    float ang = (float)Math.Atan2(b.Y - a.Y, b.X - a.X);
+                    float nx = -(float)Math.Sin(ang) * 5f;
+                    float ny = (float)Math.Cos(ang) * 5f;
+                    g.DrawLine(railPen, a.X - nx, a.Y - ny, b.X - nx, b.Y - ny);
+                    g.DrawLine(railPen, a.X + nx, a.Y + ny, b.X + nx, b.Y + ny);
+                }
+            }
+
+            // Highlight planned path of inspected vehicle
+            if (inspectedVehicle != null && !inspectedVehicle.Crashed)
+            {
+                using (Pen routePen = new Pen(Color.FromArgb(190, 52, 225, 255), 5f) { DashPattern = new float[] { 3f, 2f } })
+                {
+                    for (int i = inspectedVehicle.RouteIndex; i < inspectedVehicle.Route.Count; i++)
+                    {
+                        RoadEdge re = inspectedVehicle.Route[i];
+                        if (re.Samples.Count >= 2)
+                            g.DrawLines(routePen, re.Samples.ToArray());
+                    }
+                }
+            }
+
+            if (showEditorNodes)
+            {
+                foreach (RoadNode n in map.Nodes.Values)
+                {
+                    Color nc = n.Id == editorSelectedNode
+                        ? Color.FromArgb(241, 196, 15)
+                        : (n.IsSpawn ? Color.FromArgb(46, 204, 113) : (n.IsSink ? Color.FromArgb(231, 76, 60) : Color.FromArgb(52, 152, 219)));
+                    using (SolidBrush nb = new SolidBrush(nc))
+                        g.FillEllipse(nb, n.X - 9f, n.Y - 9f, 18f, 18f);
+                    g.DrawEllipse(Pens.White, n.X - 9f, n.Y - 9f, 18f, 18f);
+                }
+            }
+        }
+
+        private void DrawSignals(Graphics g, MapDef map)
+        {
+            foreach (RoadEdge e in map.Edges)
+            {
+                if (!e.HasSignal) continue;
+                Color c = e.Signal == SignalColor.Green
+                    ? Color.FromArgb(46, 255, 120)
+                    : (e.Signal == SignalColor.Yellow ? Color.FromArgb(255, 212, 42) : Color.FromArgb(255, 62, 58));
+
+                float sx = e.SignalPos.X;
+                float sy = e.SignalPos.Y;
+                float dx = mouseWorld.X - sx;
+                float dy = mouseWorld.Y - sy;
+                bool hov = dx * dx + dy * dy <= 20f * 20f;
+
+                using (SolidBrush glow = new SolidBrush(Color.FromArgb(65, c)))
+                    g.FillEllipse(glow, sx - 17f, sy - 17f, 34f, 34f);
+                using (SolidBrush box = new SolidBrush(Color.FromArgb(26, 30, 38)))
+                    g.FillEllipse(box, sx - 11f, sy - 11f, 22f, 22f);
+                using (Pen ring = new Pen(hov ? Color.White : Color.FromArgb(130, 145, 165), hov ? 2.2f : 1.2f))
+                    g.DrawEllipse(ring, sx - 11f, sy - 11f, 22f, 22f);
+                using (SolidBrush lamp = new SolidBrush(c))
+                    g.FillEllipse(lamp, sx - 7f, sy - 7f, 14f, 14f);
+            }
+        }
+
+        private void DrawVehicles(Graphics g)
+        {
+            if (night > 0.12f)
+            {
+                int a = (int)(62f * night);
+                using (SolidBrush coneBr = new SolidBrush(Color.FromArgb(a, 255, 248, 195)))
+                {
+                    foreach (Vehicle v in vehicles)
+                    {
+                        if (v.Crashed) continue;
+                        GraphicsState st = g.Save();
+                        g.TranslateTransform(v.Pos.X, v.Pos.Y);
+                        g.RotateTransform(v.Angle * 180f / (float)Math.PI);
+                        PointF[] cone = new PointF[]
+                        {
+                            new PointF(v.Length * 0.5f, -v.Width * 0.35f),
+                            new PointF(v.Length * 0.5f + 56f, -19f),
+                            new PointF(v.Length * 0.5f + 56f, 19f),
+                            new PointF(v.Length * 0.5f, v.Width * 0.35f)
+                        };
+                        g.FillPolygon(coneBr, cone);
+                        g.Restore(st);
+                    }
+                }
+            }
+
+            using (SolidBrush sh = new SolidBrush(Color.FromArgb(80, 0, 0, 0)))
+            using (SolidBrush win = new SolidBrush(Color.FromArgb(195, 26, 36, 48)))
+            using (SolidBrush hl = new SolidBrush(Color.FromArgb(255, 250, 210)))
+            using (SolidBrush brk = new SolidBrush(Color.FromArgb(255, 48, 38)))
+            {
+                foreach (Vehicle v in vehicles)
+                {
+                    GraphicsState st = g.Save();
+                    g.TranslateTransform(v.Pos.X, v.Pos.Y);
+                    g.RotateTransform(v.Angle * 180f / (float)Math.PI);
+
+                    float hlx = v.Length * 0.5f;
+                    float hly = v.Width * 0.5f;
+
+                    g.FillRectangle(sh, -hlx + 2f, -hly + 2f, v.Length, v.Width);
+
+                    Color bodyCol = v.Crashed ? Color.FromArgb(65, 65, 68) : v.BodyColor;
+                    using (SolidBrush bb = new SolidBrush(bodyCol))
+                        g.FillRectangle(bb, -hlx, -hly, v.Length, v.Width);
+
+                    if (v.Kind == VehicleKind.Truck && !v.Crashed)
+                    {
+                        using (SolidBrush cab = new SolidBrush(Color.FromArgb(210, 75, 60)))
+                            g.FillRectangle(cab, hlx - 11f, -hly, 11f, v.Width);
+                    }
+                    else
+                    {
+                        g.FillRectangle(win, -hlx * 0.3f, -hly * 0.72f, v.Length * 0.42f, v.Width * 0.72f);
+                    }
+
+                    if (v.Kind == VehicleKind.Taxi && !v.Crashed)
+                        g.FillRectangle(Brushes.Black, -3f, -3f, 6f, 6f);
+
+                    if (v.Kind == VehicleKind.Emergency && !v.Crashed)
+                    {
+                        bool flip = ((int)v.StrobeTimer % 2) == 0;
+                        g.FillRectangle(flip ? Brushes.Red : Brushes.DodgerBlue, -3f, -hly * 0.6f, 5f, hly * 0.55f);
+                        g.FillRectangle(flip ? Brushes.DodgerBlue : Brushes.Red, -3f, 0.5f, 5f, hly * 0.55f);
+                    }
+
+                    g.FillRectangle(hl, hlx - 2.2f, -hly + 1.2f, 2.2f, 2.5f);
+                    g.FillRectangle(hl, hlx - 2.2f, hly - 3.7f, 2.2f, 2.5f);
+                    if (v.Braking)
+                    {
+                        g.FillRectangle(brk, -hlx, -hly + 1.2f, 2.6f, 3f);
+                        g.FillRectangle(brk, -hlx, hly - 4.2f, 2.6f, 3f);
+                    }
+
+                    if (inspectedVehicle == v)
+                    {
+                        using (Pen sel = new Pen(Color.Cyan, 2f))
+                            g.DrawRectangle(sel, -hlx - 3f, -hly - 3f, v.Length + 6f, v.Width + 6f);
+                    }
+
+                    g.Restore(st);
+
+                    // Patience warning arc when waiting > 3.5s
+                    if (!v.Crashed && v.WaitTime > 3.5f && selectedMode != GameMode.Simulation)
+                    {
+                        float frac = Math.Min(1f, (v.WaitTime - 3.5f) / (v.MaxPatience - 3.5f));
+                        Color pc = frac < 0.5f
+                            ? LerpColor(Color.LimeGreen, Color.Gold, frac * 2f)
+                            : LerpColor(Color.Gold, Color.Red, (frac - 0.5f) * 2f);
+                        using (Pen pp = new Pen(pc, 3f))
+                            g.DrawArc(pp, v.Pos.X - 11f, v.Pos.Y - 24f, 22f, 22f, -90f, 360f * (1f - frac));
+                    }
+                }
+            }
+        }
+
+        private void DrawPlaying(Graphics g)
+        {
             float sx = 0f, sy = 0f;
             if (shake > 0f)
             {
@@ -781,245 +2083,123 @@ namespace IntersectionControllerPC
                 sy = ((float)rng.NextDouble() * 2f - 1f) * shake * 0.5f;
             }
 
-            GraphicsState rootState = g.Save();
-            g.TranslateTransform(ox + sx * scale, oy + sy * scale);
-            g.ScaleTransform(scale, scale);
-            g.SetClip(new RectangleF(0f, 0f, W, H));
+            GraphicsState worldState = g.Save();
+            g.TranslateTransform(VIEW_W * 0.5f + sx, VIEW_H * 0.5f + 22f + sy);
+            g.ScaleTransform(camZoom, camZoom);
+            g.TranslateTransform(-camX, -camY);
 
-            Color grass = LerpColor(Color.FromArgb(41, 74, 38), Color.FromArgb(15, 26, 20), night);
-            Color curb = LerpColor(Color.FromArgb(92, 96, 102), Color.FromArgb(44, 46, 54), night);
-            Color road = LerpColor(Color.FromArgb(58, 59, 64), Color.FromArgb(33, 34, 41), night);
-            Color dash = LerpColor(Color.FromArgb(220, 220, 198), Color.FromArgb(148, 148, 138), night);
-            Color stopCol = LerpColor(Color.FromArgb(245, 245, 240), Color.FromArgb(172, 172, 165), night);
+            DrawWorldMap(g, activeMap, false);
+            DrawVehicles(g);
+            DrawSignals(g, activeMap);
 
-            using (SolidBrush grassBrush = new SolidBrush(grass))
-                g.FillRectangle(grassBrush, 0f, 0f, W, H);
-
-            // Sidewalks / curbs
-            using (SolidBrush curbBrush = new SolidBrush(curb))
+            foreach (Spark sp in sparks)
             {
-                g.FillRectangle(curbBrush, 0f, CY - ROAD - 7f, W, (ROAD + 7f) * 2f);
-                g.FillRectangle(curbBrush, CX - ROAD - 7f, 0f, (ROAD + 7f) * 2f, H);
+                int a = Math.Max(0, Math.Min(255, (int)(sp.Life * 255f)));
+                using (SolidBrush sb = new SolidBrush(Color.FromArgb(a, sp.C)))
+                    g.FillEllipse(sb, sp.P.X - 3f, sp.P.Y - 3f, 6f, 6f);
             }
 
-            // Roads
-            using (SolidBrush roadBrush = new SolidBrush(road))
-            {
-                g.FillRectangle(roadBrush, 0f, CY - ROAD, W, ROAD * 2f);
-                g.FillRectangle(roadBrush, CX - ROAD, 0f, ROAD * 2f, H);
-            }
+            g.Restore(worldState);
 
-            // Center dashed lines
-            using (SolidBrush dashBrush = new SolidBrush(dash))
+            if (raining)
             {
-                for (float x = 14f; x < CX - ROAD - 18f; x += 30f)
-                    g.FillRectangle(dashBrush, x, CY - 1.5f, 15f, 3f);
-                for (float x = CX + ROAD + 18f; x < W - 8f; x += 30f)
-                    g.FillRectangle(dashBrush, x, CY - 1.5f, 15f, 3f);
-                for (float y = 14f; y < CY - ROAD - 18f; y += 30f)
-                    g.FillRectangle(dashBrush, CX - 1.5f, y, 3f, 15f);
-                for (float y = CY + ROAD + 18f; y < H - 8f; y += 30f)
-                    g.FillRectangle(dashBrush, CX - 1.5f, y, 3f, 15f);
-            }
-
-            // Stop lines for approaching lanes
-            using (SolidBrush stopBrush = new SolidBrush(stopCol))
-            {
-                g.FillRectangle(stopBrush, CX - ROAD - 6f, CY + 4f, 4f, ROAD - 8f);   // Eastbound
-                g.FillRectangle(stopBrush, CX + ROAD + 2f, CY - ROAD + 4f, 4f, ROAD - 8f); // Westbound
-                g.FillRectangle(stopBrush, CX - ROAD + 4f, CY - ROAD - 6f, ROAD - 8f, 4f); // Southbound
-                g.FillRectangle(stopBrush, CX + 4f, CY + ROAD + 2f, ROAD - 8f, 4f);   // Northbound
-            }
-
-            // Night headlight cones (drawn underneath cars)
-            if (night > 0.15f)
-            {
-                int alpha = (int)(58f * night);
-                using (SolidBrush beamBrush = new SolidBrush(Color.FromArgb(alpha, 255, 248, 195)))
+                using (Pen rp = new Pen(Color.FromArgb(105, 175, 215, 255), 1.3f))
                 {
-                    foreach (Car c in cars)
-                    {
-                        if (!c.Active) continue;
-                        GraphicsState cs = g.Save();
-                        g.TranslateTransform(c.Pos.X, c.Pos.Y);
-                        g.RotateTransform(c.Angle * 180f / (float)Math.PI);
-                        PointF[] cone = new PointF[]
-                        {
-                            new PointF(CAR_L * 0.5f, -CAR_W * 0.35f),
-                            new PointF(CAR_L * 0.5f + 58f, -20f),
-                            new PointF(CAR_L * 0.5f + 58f, 20f),
-                            new PointF(CAR_L * 0.5f, CAR_W * 0.35f)
-                        };
-                        g.FillPolygon(beamBrush, cone);
-                        g.Restore(cs);
-                    }
+                    foreach (RainDrop r in rainDrops)
+                        g.DrawLine(rp, r.X, r.Y, r.X - 4f, r.Y + 15f);
                 }
             }
 
-            // Cars
-            using (SolidBrush shadowBrush = new SolidBrush(Color.FromArgb(75, 0, 0, 0)))
-            using (SolidBrush glassBrush = new SolidBrush(Color.FromArgb(190, 28, 38, 48)))
-            using (SolidBrush headLightBrush = new SolidBrush(Color.FromArgb(255, 250, 210)))
-            using (SolidBrush brakeBrush = new SolidBrush(Color.FromArgb(255, 50, 40)))
-            {
-                foreach (Car c in cars)
-                {
-                    if (!c.Active) continue;
-                    GraphicsState cs = g.Save();
-                    g.TranslateTransform(c.Pos.X, c.Pos.Y);
-                    g.RotateTransform(c.Angle * 180f / (float)Math.PI);
-
-                    g.FillRectangle(shadowBrush, -CAR_L * 0.5f + 1.5f, -CAR_W * 0.5f + 2f, CAR_L, CAR_W);
-                    using (SolidBrush body = new SolidBrush(c.BodyColor))
-                        g.FillRectangle(body, -CAR_L * 0.5f, -CAR_W * 0.5f, CAR_L, CAR_W);
-
-                    // Cabin / windshield
-                    g.FillRectangle(glassBrush, -CAR_L * 0.18f, -CAR_W * 0.36f, CAR_L * 0.45f, CAR_W * 0.72f);
-
-                    // Headlights
-                    g.FillRectangle(headLightBrush, CAR_L * 0.5f - 2.2f, -CAR_W * 0.42f, 2.2f, 2.6f);
-                    g.FillRectangle(headLightBrush, CAR_L * 0.5f - 2.2f, CAR_W * 0.42f - 2.6f, 2.2f, 2.6f);
-
-                    // Taillights / brake lights
-                    if (c.Braking)
-                    {
-                        g.FillRectangle(brakeBrush, -CAR_L * 0.5f, -CAR_W * 0.42f, 2.6f, 3f);
-                        g.FillRectangle(brakeBrush, -CAR_L * 0.5f, CAR_W * 0.42f - 3f, 2.6f, 3f);
-                    }
-
-                    g.Restore(cs);
-                }
-            }
-
-            // Traffic lights at the 4 corners
-            for (int i = 0; i < 4; i++)
-            {
-                string st = (axis == lightAxis[i]) ? (phase == "green" ? "green" : "yellow") : "red";
-                Color lamp = st == "green"
-                    ? Color.FromArgb(46, 255, 122)
-                    : (st == "yellow" ? Color.FromArgb(255, 210, 46) : Color.FromArgb(255, 64, 64));
-
-                float lx = lightPos[i].X;
-                float ly = lightPos[i].Y;
-                bool hover = Math.Abs(mouseWorld.X - lx) <= 24f && Math.Abs(mouseWorld.Y - ly) <= 24f;
-
-                using (SolidBrush glow = new SolidBrush(Color.FromArgb(55, lamp)))
-                    g.FillEllipse(glow, lx - 22f, ly - 22f, 44f, 44f);
-
-                using (SolidBrush housing = new SolidBrush(Color.FromArgb(30, 34, 42)))
-                    g.FillRectangle(housing, lx - 14f, ly - 14f, 28f, 28f);
-
-                using (Pen border = new Pen(hover ? Color.White : Color.FromArgb(110, 120, 135), hover ? 2f : 1.2f))
-                    g.DrawRectangle(border, lx - 14f, ly - 14f, 28f, 28f);
-
-                using (SolidBrush bulb = new SolidBrush(lamp))
-                    g.FillEllipse(bulb, lx - 8.5f, ly - 8.5f, 17f, 17f);
-            }
-
-            // Crash sparks
-            foreach (Spark s in sparks)
-            {
-                int a = Math.Max(0, Math.Min(255, (int)(s.Life * 255f)));
-                using (SolidBrush sb = new SolidBrush(Color.FromArgb(a, s.C)))
-                    g.FillEllipse(sb, s.P.X - 3f, s.P.Y - 3f, 6f, 6f);
-            }
-
-            // Crash red flash
             if (flash > 0f)
             {
-                int fa = Math.Max(0, Math.Min(180, (int)(flash * 380f)));
-                using (SolidBrush fb = new SolidBrush(Color.FromArgb(fa, 255, 55, 40)))
-                    g.FillRectangle(fb, 0f, 0f, W, H);
+                int fa = Math.Max(0, Math.Min(175, (int)(flash * 360f)));
+                using (SolidBrush fb = new SolidBrush(Color.FromArgb(fa, 255, 55, 42)))
+                    g.FillRectangle(fb, 0f, 0f, VIEW_W, VIEW_H);
             }
 
-            DrawHud(g);
-            g.Restore(rootState);
-        }
+            // Top HUD bar
+            using (SolidBrush bar = new SolidBrush(Color.FromArgb(215, 14, 19, 27)))
+                g.FillRectangle(bar, 0f, 0f, VIEW_W, 74f);
 
-        private void DrawHud(Graphics g)
-        {
-            using (SolidBrush bar = new SolidBrush(Color.FromArgb(190, 14, 18, 24)))
-                g.FillRectangle(bar, 0f, 0f, W, 76f);
+            int hs = GetHighScore(activeMap.Id, selectedMode);
+            string modeStr = selectedMode == GameMode.Target
+                ? string.Format("Target: {0}/{1}   Time Left: {2}   Crashes: {3}/3", score, activeMap.TargetScore, FmtTime(activeMap.TimeLimit - elapsed), crashes)
+                : (selectedMode == GameMode.HighScore
+                    ? string.Format("Score: {0}   High Score: {1}   Time: {2}", score, Math.Max(score, hs), FmtTime(elapsed))
+                    : string.Format("Simulation Score: {0}   Active Vehicles: {1}   Time: {2}", score, vehicles.Count, FmtTime(elapsed)));
 
-            string stats = string.Format(
-                "Score: {0}     Best: {1}     Crashes: {2}/{3}     Time: {4}     Level: {5}     Active Green: {6} ({7})",
-                score, best, crashes, MAX_CRASHES, FmtTime(elapsed), level, axis, phase.ToUpperInvariant());
-            g.DrawString(stats, hudFont, Brushes.White, 14f, 10f);
+            g.DrawString(activeMap.Name + "   ·   " + modeStr, fHud, Brushes.White, 14f, 10f);
 
-            StringFormat sf = new StringFormat
+            if (inspectedVehicle != null)
             {
-                Alignment = StringAlignment.Center,
-                LineAlignment = StringAlignment.Center
-            };
-
-            foreach (HudButton b in hudButtons)
+                string vInfo = string.Format("Selected: {0} ({1}) — Click again to {2}",
+                    inspectedVehicle.Kind, inspectedVehicle.ManualStop ? "STOPPED" : "Moving",
+                    inspectedVehicle.ManualStop ? "Release" : "Hold/Stop");
+                g.DrawString(vInfo, fSmall, Brushes.Cyan, 700f, 12f);
+            }
+            else
             {
-                bool hov = b.Rect.Contains(mouseWorld);
-                Color bg = hov ? Color.FromArgb(66, 135, 245) : Color.FromArgb(40, 48, 62);
-                using (SolidBrush bb = new SolidBrush(bg))
-                    g.FillRectangle(bb, b.Rect);
-                using (Pen bp = new Pen(Color.FromArgb(110, 128, 152), 1f))
-                    g.DrawRectangle(bp, b.Rect.X, b.Rect.Y, b.Rect.Width, b.Rect.Height);
-                g.DrawString(b.Label(), btnFont, Brushes.White, b.Rect, sf);
+                g.DrawString("Tip: Click or drag across signals to switch  ·  Click a vehicle to see route/stop  ·  Right-drag pan, Wheel zoom",
+                    fSmall, Brushes.Silver, 470f, 12f);
             }
 
-            using (SolidBrush hintBrush = new SolidBrush(Color.FromArgb(205, 220, 235)))
+            if (ended)
             {
-                g.DrawString(
-                    "Click a corner signal or press Space to switch lights  ·  F11 fullscreen  ·  100% Ad-Free PC Build",
-                    hintFont, hintBrush, 634f, 47f);
-            }
+                using (SolidBrush dim = new SolidBrush(Color.FromArgb(165, 0, 0, 0)))
+                    g.FillRectangle(dim, 0f, 0f, VIEW_W, VIEW_H);
 
-            if (!running)
-            {
-                using (SolidBrush dim = new SolidBrush(Color.FromArgb(150, 0, 0, 0)))
-                    g.FillRectangle(dim, 0f, 0f, W, H);
-
-                RectangleF card = new RectangleF(CX - 250f, CY - 125f, 500f, 250f);
-                using (SolidBrush cb = new SolidBrush(Color.FromArgb(242, 22, 27, 34)))
+                RectangleF card = new RectangleF(VIEW_W * 0.5f - 250f, VIEW_H * 0.5f - 120f, 500f, 245f);
+                using (SolidBrush cb = new SolidBrush(Color.FromArgb(244, 22, 28, 38)))
                     g.FillRectangle(cb, card);
-                using (Pen cp = new Pen(Color.FromArgb(90, 145, 220), 2f))
+                using (Pen cp = new Pen(won ? Color.FromArgb(46, 204, 113) : Color.FromArgb(231, 76, 60), 2f))
                     g.DrawRectangle(cp, card.X, card.Y, card.Width, card.Height);
 
-                string heading = gameOver ? "Game Over" : "Intersection Controller";
-                g.DrawString(heading, titleFont, Brushes.White, new RectangleF(card.X, card.Y + 18f, card.Width, 38f), sf);
+                StringFormat sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
+                g.DrawString(won ? "Level Passed!" : "Game Over", fHero, Brushes.White,
+                    new RectangleF(card.X, card.Y + 18f, card.Width, 46f), sf);
+                g.DrawString(
+                    string.Format("{0}\n\nScore: {1}   ·   Local Best: {2}", endReason, score, GetHighScore(activeMap.Id, selectedMode)),
+                    fSub, Brushes.Gainsboro, new RectangleF(card.X + 24f, card.Y + 72f, card.Width - 48f, 95f), sf);
 
-                string desc = gameOver
-                    ? string.Format(
-                        "The intersection jammed after {0} crashes.\nFinal Score: {1}   ·   Best Score: {2}   ·   Survived: {3}\n\nClick below or press Space to play again.",
-                        crashes, score, best, FmtTime(elapsed))
-                    : "Control the 4-way traffic signals and prevent collisions.\n" +
-                      "Click any traffic light or press Space to switch the green axis.\n" +
-                      "Each vehicle safely exiting scores +10 points. 3 crashes = Game Over.";
-
-                g.DrawString(desc, bodyFont, Brushes.Gainsboro, new RectangleF(card.X + 24f, card.Y + 66f, card.Width - 48f, 110f), sf);
-
-                bool btnHover = overlayButtonRect.Contains(mouseWorld);
-                using (SolidBrush ob = new SolidBrush(btnHover ? Color.FromArgb(56, 204, 113) : Color.FromArgb(39, 174, 96)))
-                    g.FillRectangle(ob, overlayButtonRect);
-                g.DrawString(gameOver ? "Play Again" : "Start Game", hudFont, Brushes.White, overlayButtonRect, sf);
+                RectangleF againBtn = new RectangleF(VIEW_W * 0.5f - 165f, VIEW_H * 0.5f + 64f, 155f, 40f);
+                RectangleF mapsBtn = new RectangleF(VIEW_W * 0.5f + 10f, VIEW_H * 0.5f + 64f, 155f, 40f);
+                using (SolidBrush b1 = new SolidBrush(Color.FromArgb(39, 174, 96)))
+                    g.FillRectangle(b1, againBtn);
+                using (SolidBrush b2 = new SolidBrush(Color.FromArgb(52, 152, 219)))
+                    g.FillRectangle(b2, mapsBtn);
+                g.DrawString("Play Again", fBtn, Brushes.White, againBtn, sf);
+                g.DrawString("Select Map", fBtn, Brushes.White, mapsBtn, sf);
             }
-            else if (paused)
-            {
-                RectangleF pbox = new RectangleF(CX - 130f, CY - 32f, 260f, 64f);
-                using (SolidBrush pb = new SolidBrush(Color.FromArgb(230, 20, 24, 32)))
-                    g.FillRectangle(pb, pbox);
-                using (Pen pp = new Pen(Color.White, 1.5f))
-                    g.DrawRectangle(pp, pbox.X, pbox.Y, pbox.Width, pbox.Height);
-                g.DrawString("PAUSED — Press P to Resume", hudFont, Brushes.White, pbox, sf);
-            }
+        }
+
+        private void DrawEditor(Graphics g)
+        {
+            GraphicsState ws = g.Save();
+            g.TranslateTransform(VIEW_W * 0.5f, VIEW_H * 0.5f + 22f);
+            g.ScaleTransform(camZoom, camZoom);
+            g.TranslateTransform(-camX, -camY);
+
+            DrawWorldMap(g, editorMap, true);
+            DrawSignals(g, editorMap);
+
+            g.Restore(ws);
+
+            using (SolidBrush bar = new SolidBrush(Color.FromArgb(220, 14, 19, 27)))
+                g.FillRectangle(bar, 0f, 0f, VIEW_W, 56f);
+            g.DrawString(editorStatus, fSmall, Brushes.Gainsboro, 570f, 21f);
         }
 
         protected override void Dispose(bool disposing)
         {
             if (disposing)
             {
-                loopTimer.Dispose();
-                hudFont.Dispose();
-                btnFont.Dispose();
-                hintFont.Dispose();
-                titleFont.Dispose();
-                bodyFont.Dispose();
+                timer.Dispose();
+                fHero.Dispose();
+                fSub.Dispose();
+                fCardTitle.Dispose();
+                fHud.Dispose();
+                fSmall.Dispose();
+                fBtn.Dispose();
             }
             base.Dispose(disposing);
         }
